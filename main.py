@@ -625,7 +625,7 @@ def run_autonomous(driver, db, options):
                         driver.get(job.url)
                         form, reason = prepare(driver, job.url, options.profile_data, answers, wait,
                                                job=job, letter_directory=HOME / "cover_letters" if options.cover_letters else None)
-                        if not form and reason == "Application form not recognized" and attempt < options.retries:
+                        if not form and reason.startswith("Application form not recognized") and attempt < options.retries:
                             print(f"  Retrying slow application form ({attempt + 1}/{options.retries})", flush=True)
                             time.sleep(min(2 ** attempt, 5))
                             continue
