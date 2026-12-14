@@ -92,7 +92,7 @@ def linkedin_url(url):
     return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
-def search_url(keywords, location, page, career_fit=False, remote=False):
+def search_url(keywords, location, page, career_fit=False, remote=False, easy_only=False):
     params = {"keywords": keywords, "f_TPR": "r2592000", "start": page * 25}
     if career_fit:
         params["f_JT"] = "F"
@@ -100,6 +100,8 @@ def search_url(keywords, location, page, career_fit=False, remote=False):
             params["f_WT"] = "2"
     else:
         params["f_E"] = "1,2,3"
+    if easy_only:
+        params["f_AL"] = "true"
     if location:
         params["location"] = location
     return f"{LINKEDIN}/jobs/search/?{urlencode(params)}"
@@ -728,8 +730,11 @@ def apply_job(driver, db, job_id, options):
             return "filtered"
         print(f"  Fit score {decision.score}: " + "; ".join(decision.notes))
     try:
-        site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=20)
+        site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=20, easy_only=options.easy_apply_only)
     except TimeoutException:
+        if options.easy_apply_only:
+            print(f"  No eligible Easy Apply button at {url}")
+            return "not easy apply"
         print(f"  No available Apply button at {url}")
         print(f"  Browser URL: {driver.current_url}")
         print(f"  Page title: {driver.title}")
@@ -741,13 +746,13 @@ def apply_job(driver, db, job_id, options):
         if reserve(db, job_id, url):
             record(db, job_id, "already applied", url)
         return "already applied"
-    print(f"  {driver.title or url}")
+    print(f"  {driver.title or url} | {site}")
     before, old_url = set(driver.window_handles), driver.current_url
     try:
         click_apply(driver, button)
     except (StaleElementReferenceException, ElementClickInterceptedException):
         try:
-            site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=8)
+            site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=8, easy_only=options.easy_apply_only)
             if site == "applied":
                 record(db, job_id, "already applied", url)
                 return "already applied"
@@ -780,7 +785,7 @@ def run(driver, db, options):
         for keywords, location, remote in searches:
             print(f"Search: {keywords} | {location or 'any location'}" + (" | remote" if remote else ""), flush=True)
             for page in range(options.pages):
-                driver.get(search_url(keywords, location, page, options.career_fit, remote))
+                driver.get(search_url(keywords, location, page, options.career_fit, remote, options.easy_apply_only))
                 page_ids = collect_page(driver)
                 if not page_ids:
                     break
@@ -830,6 +835,7 @@ def main():
     parser.add_argument("--profile", type=Path, help="Applicant JSON (default: ~/.job-applying/profile.json)")
     parser.add_argument("--setup", action="store_true", help="Create or update your local applicant profile")
     parser.add_argument("--history", action="store_true", help="List previously recorded applications and links")
+    parser.add_argument("--easy-apply-only", action="store_true", help="Request LinkedIn Easy Apply listings and skip jobs without a confirmed Easy Apply button")
     parser.add_argument("--career-fit", action="store_true", help="Search high-paying customer-facing engineering jobs; always review before submission")
     parser.add_argument("--min-base", type=int, default=110000, help="Minimum annual base salary for career-fit (default: 110000)")
     parser.add_argument("--preferred-base", type=int, default=140000, help="Preferred annual base salary (default: 140000)")
@@ -865,6 +871,8 @@ def main():
         parser.error("--retry-queued requires --auto-apply")
     if options.submit_approved and (not options.auto_apply or options.review):
         parser.error("--submit-approved requires --auto-apply without --review")
+    if options.easy_apply_only and (options.auto_apply or options.company_only or options.company_sites or options.board or options.apply_url or options.urls_file):
+        parser.error("--easy-apply-only is for LinkedIn searches, not employer-board mode")
     if options.auto_apply:
         if options.company_sites or options.apply_url or options.urls_file or options.unattended:
             parser.error("--auto-apply searches configured employer boards only; use --board to select boards")
