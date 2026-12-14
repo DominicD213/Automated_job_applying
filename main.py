@@ -1,261 +1,567 @@
+"""Find LinkedIn jobs and apply through Easy Apply, Greenhouse, or Lever.
+
+Run python main.py --setup once to configure autofill, or --help for options.
+Requires Python 3.10+, Chrome, and Selenium 4.
+"""
+
+import argparse
+import json
+import re
+import sqlite3
+import sys
+from collections import Counter
+from contextlib import closing, contextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from selenium import webdriver
-from selenium.common import TimeoutException, NoSuchElementException
-from selenium.webdriver import ActionChains
+from selenium.common.exceptions import (
+    NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException,
+)
 from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
-import time
 
-class LinkedInJobSearch:
-    def __init__(self, username, password, job_search, location):
-        self.username = username
-        self.password = password
-        self.job_search = job_search
-        self.location = location
-        self.driver = self._initialize_driver()
 
-    def _initialize_driver(self):
-        options = webdriver.ChromeOptions()
-        return webdriver.Chrome(options=options)
+HOME = Path.home() / ".job-applying"
+LINKEDIN = "https://www.linkedin.com"
+PROFILE_FIELDS = ("first_name", "last_name", "email", "phone", "resume")
+ATS_HOSTS = {
+    "jobs.lever.co": "Lever", "jobs.eu.lever.co": "Lever",
+    "boards.greenhouse.io": "Greenhouse", "job-boards.greenhouse.io": "Greenhouse",
+    "job-boards.eu.greenhouse.io": "Greenhouse", "boards.eu.greenhouse.io": "Greenhouse",
+}
+FORMS = {
+    "Easy Apply": ".jobs-easy-apply-modal, [role=dialog]:has(form), [role=dialog]:has(footer button)",
+    "Lever": "form#application-form, form:has(input[name=resume]):has(input[name=name])",
+    "Greenhouse": "form#application_form, form#application-form, form:has(input#first_name):has(input#last_name)",
+}
+FIELDS = {
+    "Lever": {"full_name": "input[name=name]",
+              "email": "input[name=email]", "phone": "input[name=phone]", "resume": "input[type=file][name=resume]"},
+    "Greenhouse": {"first_name": "input#first_name", "last_name": "input#last_name",
+                   "email": "input#email", "phone": "input#phone", "resume": "input[type=file]#resume"},
+}
+NEXT = {"next", "continue", "review", "review application", "continue to next step", "review your application"}
+SUBMIT = {"submit application", "submit your application"}
+APPLY = {"apply", "apply now", "apply for this job", "apply to this job"}
+SEARCH_EMPTY = ".jobs-search-no-results-banner, .jobs-search-no-results, [data-test-no-results]"
+CTA = ".jobs-apply-button, [data-live-test-job-apply-button], [data-view-name=job-apply-button], a[href*='/jobs/view/externalApply/']"
+APPLIED = ".jobs-s-apply__application-link, [data-view-name=job-application-tracker], .jobs-details-top-card__apply-error"
+LOCKED = {"submitted", "reported submitted", "already applied", "unconfirmed"}
 
-    def login(self):
-        self.driver.get('https://www.linkedin.com')
-        username_input = self.driver.find_element(By.ID, 'session_key')
-        username_input.send_keys(self.username)
-        password_input = self.driver.find_element(By.ID, 'session_password')
-        password_input.send_keys(self.password)
-        submit_button = self.driver.find_element(By.CLASS_NAME, 'sign-in-form__submit-btn--full-width')
-        submit_button.click()
 
-    def click_jobs_tab(self):
+def wait(driver, condition, seconds=8):
+    return WebDriverWait(driver, seconds, poll_frequency=0.25,
+                         ignored_exceptions=(StaleElementReferenceException,)).until(condition)
+
+
+def visible(root, selector):
+    return next((el for el in root.find_elements(By.CSS_SELECTOR, selector) if el.is_displayed()), None)
+
+
+def action(root, labels, selector="button, input[type=submit], a[href]"):
+    # Resolve the whole group in one browser round trip, including during polling.
+    driver = root.parent if isinstance(root, WebElement) else root
+    scope = None if root is driver else root
+    return driver.execute_script("""
+        const [scope, selector, labels] = arguments;
+        for (const el of (scope || document).querySelectorAll(selector)) {
+            if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') continue;
+            const names = [el.innerText, el.getAttribute('value'), el.getAttribute('aria-label')];
+            if (names.some(n => n && labels.includes(n.toLowerCase().trim().replace(/\\s+/g, ' ')))) return el;
+        }
+        return null;
+    """, scope, selector, sorted(labels))
+
+
+def provider(url):
+    address = urlsplit(url)
+    return ATS_HOSTS.get(address.hostname) if address.scheme == "https" else None
+
+
+def linkedin_url(url):
+    host = urlsplit(url).hostname or ""
+    return host == "linkedin.com" or host.endswith(".linkedin.com")
+
+
+def search_url(keywords, location, page):
+    params = {"keywords": keywords, "f_TPR": "r2592000", "f_E": "1,2,3", "start": page * 25}
+    if location:
+        params["location"] = location
+    return f"{LINKEDIN}/jobs/search/?{urlencode(params)}"
+
+
+def read_profile(path):
+    raw = profile_values(path)
+    profile = {key: raw.get(key, "").strip() for key in PROFILE_FIELDS}
+    if profile["resume"]:
+        resume = (path.parent / Path(profile["resume"]).expanduser()).resolve()
+        if not resume.is_file():
+            raise ValueError(f"Resume file does not exist: {resume}")
+        profile["resume"] = str(resume)
+    if profile["first_name"] and profile["last_name"]:
+        profile["full_name"] = f"{profile['first_name']} {profile['last_name']}"
+    return profile
+
+
+def profile_values(path):
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or any(not isinstance(raw.get(k, ""), str) for k in PROFILE_FIELDS):
+        raise ValueError("Profile must contain text values for name, email, phone, and resume.")
+    return raw
+
+
+def setup(path):
+    existing = profile_values(path) if path.exists() else {}
+    print("Enter the details to use for employer applications. Enter keeps the current value.")
+    profile = {}
+    for key in PROFILE_FIELDS:
+        old = existing.get(key, "")
+        value = input(f"{key.replace('_', ' ').title()} [{old}]: ").strip()
+        profile[key] = value.strip('"') if value else old
+    if profile["resume"] and not (path.parent / Path(profile["resume"]).expanduser()).is_file():
+        raise ValueError("Resume file does not exist. Enter a full path to your resume.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(profile, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved profile to {path}")
+
+
+def history(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+        job_id TEXT PRIMARY KEY, status TEXT NOT NULL, url TEXT NOT NULL,
+        updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    db.commit()
+
+
+def record(db, job_id, status, url):
+    with db:
+        db.execute("""INSERT INTO jobs(job_id, status, url) VALUES (?, ?, ?)
+                      ON CONFLICT(job_id) DO UPDATE SET status=excluded.status, url=excluded.url,
+                      updated=CURRENT_TIMESTAMP""", (job_id, status, url))
+
+
+def reserve(db, job_id, url):
+    # Commit before any final click or manual handoff. A crash must not trigger a retry.
+    with db:
+        cursor = db.execute("""INSERT INTO jobs(job_id,status,url) VALUES (?, 'unconfirmed', ?)
+            ON CONFLICT(job_id) DO UPDATE SET status='unconfirmed', url=excluded.url,
+            updated=CURRENT_TIMESTAMP WHERE jobs.status='skipped'""", (job_id, url))
+        return cursor.rowcount == 1
+
+
+def sign_in(driver):
+    driver.get(f"{LINKEDIN}/feed/")
+    def authenticated(browser):
+        address = urlsplit(browser.current_url)
+        return (linkedin_url(browser.current_url) and address.path.startswith(("/feed", "/jobs"))
+                and browser.get_cookie("li_at"))
+    if not authenticated(driver):
+        print("Sign in to LinkedIn in the Chrome window. The session will be reused on later runs.", flush=True)
+        wait(driver, authenticated, 300)
+
+
+# Collect IDs, not WebElements. LinkedIn can replace cards as the results pane scrolls.
+SCAN_CARDS = """
+const pane = document.querySelector('.jobs-search-results-list, .scaffold-layout__list, .jobs-search__results-list') || document;
+const ids = new Set();
+for (const card of pane.querySelectorAll('[data-occludable-job-id], [data-job-id], a[href*="/jobs/view/"]')) {
+    const href = card.getAttribute('href') || '';
+    const match = href.match(/\\/jobs\\/view\\/(?:[^/?#]*-)?(\\d+)(?:[/?#]|$)/);
+    const id = card.getAttribute('data-occludable-job-id') || card.getAttribute('data-job-id') || (match && match[1]);
+    if (id && /^\\d+$/.test(id)) ids.add(id);
+}
+return [...ids];
+"""
+SCROLL_RESULTS = """
+const anchor = document.querySelector('[data-occludable-job-id], [data-job-id], a[href*="/jobs/view/"]');
+for (let el = anchor && anchor.parentElement; el; el = el.parentElement) {
+    if (el.scrollHeight <= el.clientHeight + 2 || !/(auto|scroll)/.test(getComputedStyle(el).overflowY)) continue;
+    const old = el.scrollTop;
+    el.scrollTop += Math.max(1, el.clientHeight * 0.85);
+    return Math.abs(el.scrollTop - old) > 1;
+}
+return false;
+"""
+
+
+def collect_page(driver):
+    def loaded(browser):
+        ids = browser.execute_script(SCAN_CARDS)
+        if ids:
+            return ("jobs", ids)
+        if visible(browser, SEARCH_EMPTY):
+            return ("empty", [])
+        if not linkedin_url(browser.current_url) or "/jobs/search" not in urlsplit(browser.current_url).path:
+            raise RuntimeError("LinkedIn left the search page. Check your sign-in and run again.")
+        return False
+    _, initial = wait(driver, loaded, 15)
+    ids = dict.fromkeys(initial)
+    for _ in range(32):
+        if not ids or len(ids) >= 25 or not driver.execute_script(SCROLL_RESULTS):
+            break
+        # Wait briefly only when scrolling may have triggered lazy rendering.
         try:
-            jobs_tab = WebDriverWait(self.driver, 80).until(
-                EC.presence_of_element_located((By.LINK_TEXT, 'Jobs')))
-            self.driver.execute_script("arguments[0].scrollIntoView();", jobs_tab)
-            jobs_tab.click()
-            print('Jobs Tab clicked')
-        except Exception:
-            print("Error clicking on the Jobs tab:")
-
-    def select_search_bar(self):
-        try:
-            search_bar_job = WebDriverWait(self.driver, 20).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, '.jobs-search-box__text-input')))
-            search_bar_job.click()
-            search_bar_job.clear()
-            search_bar_job.send_keys(self.job_search)
-            search_bar_job.send_keys(Keys.RETURN)
-
-            time.sleep(1)
-
-            location_search_bar = WebDriverWait(self.driver, 20).until(
-                EC.presence_of_element_located((By.XPATH, '//*[@aria-label="City, state, or zip code"]')))
-            location_search_bar.click()
-            location_search_bar.clear()
-            location_search_bar.send_keys(self.location)
-            location_search_bar.send_keys(Keys.RETURN)
-            print('Search bar clicked')
-            time.sleep(2)
-
-        except Exception:
-            print("Error locating or interacting with the job search bar:")
-
-    def job_filtering(self):
-        try:
-            easy_apply_button = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.XPATH, '//*[@aria-label="Easy Apply filter."]')))
-            easy_apply_button.click()
-        except Exception:
-            print('Easy apply button not selected.')
-
-        time.sleep(5)
-
-        try:
-            print("Clicking on Time Posted filter...")
-            time_filter = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable(
-                    (By.CSS_SELECTOR, '#searchFilter_timePostedRange, #searchFilter_timePostedRange-trigger')))
-            time_filter.click()
-            past_week = '//*[@for="timePostedRange-r604800"]'
-            past_month = '//*[@for="timePostedRange-r2592000"]'
-            time.sleep(1)
-            past_week_option = WebDriverWait(self.driver, 20).until(
-                EC.element_to_be_clickable((By.XPATH, past_month)))
-            past_week_option.click()
-            sumbition_filter = WebDriverWait(self.driver, 20).until(
-                EC.element_to_be_clickable((By.XPATH, '//*[@data-control-name="filter_show_results"]')))
-            sumbition_filter.click()
-
-            print("Selected 'Past Week' option successfully.")
-
+            new = wait(driver, lambda b: [i for i in b.execute_script(SCAN_CARDS) if i not in ids], 0.8)
+            ids.update(dict.fromkeys(new))
         except TimeoutException:
-            print("Timeout occurred while waiting for time posted filter.")
-        except Exception as e:
-            print("Error interacting with the time posted filter:", e)
+            continue
+    return list(ids)
 
-        time.sleep(5)
-        try:
-            print("Clicking on Experience Level filter...")
-            exp_filter = WebDriverWait(self.driver, 20).until(
-                EC.element_to_be_clickable((By.ID, 'searchFilter_experience')))
-            exp_filter.click()
-            time.sleep(1)
-            for exp_level in ['experience-1', 'experience-2', 'experience-3']:
-                exp_option = WebDriverWait(self.driver, 20).until(
-                    EC.element_to_be_clickable((By.XPATH, f'//*[@for="{exp_level}"]')))
-                exp_option.click()
-                print(f"Selected {exp_level} option successfully.")
-            time.sleep(1)
-            exp_filter.send_keys(Keys.RETURN)
-        except TimeoutException:
-            print("Timeout occurred while waiting for experience level filter.")
-        except Exception:
-            print("Error interacting with the experience level filter:")
 
-    def easy_Applying(self):
-        try:
-            total_results = WebDriverWait(self.driver, 10).until(
-                EC.presence_of_element_located((By.CLASS_NAME, "display-flex.t-12.t-black--light.t-normal")))
-            total_results_int = int(total_results.text.split(' ', 1)[0].replace(",", ""))
-            print("Total results:", total_results_int)
-
-            results = WebDriverWait(self.driver, 10).until(
-                EC.presence_of_all_elements_located((By.CLASS_NAME,
-                                                     "ember-view.jobs-search-results__list-item.occludable-update.p0.relative.scaffold-layout__list-item")))
-
-            self.apply_to_jobs(results)
-
-            if total_results_int > 25:
-                find_pages = self.driver.find_elements(By.CLASS_NAME, 'artdeco-pagination__indicator')
-                total_pages_int = len(find_pages)
-
-                for page_num in range(2, total_pages_int + 1):
-                    try:
-                        time.sleep(2)
-                        page_button_xpath = f"//button[@aria-label='Page {page_num}']"
-                        page_button = WebDriverWait(self.driver, 20).until(
-                            EC.element_to_be_clickable((By.XPATH, page_button_xpath))
-                        )
-                        print(f"Moving to page {page_num}...")
-                        page_button.click()
-                        time.sleep(2)
-                    except Exception as e:
-                        print(f"An error occurred while navigating to page {page_num}: {str(e)}")
-
-                    results = WebDriverWait(self.driver, 20).until(
-                        EC.presence_of_all_elements_located((By.CLASS_NAME,
-                                                                "ember-view.jobs-search-results__list-item.occludable-update.p0.relative.scaffold-layout__list-item")))
-                    self.apply_to_jobs(results)
-
-                    # Check if there's a "Next" button available
-                    if total_results_int > 8 and page_num == total_pages_int:
-                        next_button = self.driver.find_element(By.CLASS_NAME, "artdeco-pagination__button--next")
-                        if next_button.is_enabled():
-                            next_button.click()
-                            time.sleep(2)
-                            print("Moving to next set of pages...")
-        except Exception as e:
-            print("An error occurred:", str(e))
-
-    def apply_to_jobs(self, results):
-        for result in results:
+@contextmanager
+def job_tab(driver):
+    original, existing = driver.current_window_handle, set(driver.window_handles)
+    driver.switch_to.new_window("tab")
+    try:
+        yield
+    finally:
+        for handle in set(driver.window_handles) - existing:
             try:
-                hover = ActionChains(self.driver).move_to_element(result)
-                hover.perform()
-                titles = result.find_elements(By.CLASS_NAME,
-                                              'disabled.ember-view.job-card-container__link.job-card-list__title')
-                time.sleep(1)
-                for title in titles:
-                    time.sleep(2)
-                    self.submit_apply(title)
-            except Exception as e:
-                print("An error occurred while applying to a job:", str(e))
-
-    def submit_apply(self, job_add):
-        try:
-            print('You are applying to the position of: ', job_add.text)
-            job_add.click()
-            time.sleep(1)
-            in_apply = WebDriverWait(self.driver, 10).until(
-                EC.element_to_be_clickable((By.CLASS_NAME,
-                                            'jobs-apply-button.artdeco-button.artdeco-button--3.artdeco-button--primary.ember-view')))
-
-            if in_apply.text.strip() == 'Easy Apply':
-                in_apply.click()
-                print('Easy Apply button clicked')
-                time.sleep(1)
-            else:
+                driver.switch_to.window(handle)
+                driver.close()
+            except NoSuchWindowException:
                 pass
+        driver.switch_to.window(original)
 
-            self.click_submit_button()
 
-        except NoSuchElementException:
-            print('You already applied to this job, go to next...')
+def applied(driver):
+    for el in driver.find_elements(By.CSS_SELECTOR, APPLIED + ", .jobs-apply-button, .post-apply-timeline"):
+        if el.is_displayed() and re.search(r"\b(applied|application submitted)\b", el.text, re.I):
+            return True
+    return False
 
-        except Exception:
-            print('Not direct application, going to next...')
+
+def job_action(driver):
+    if applied(driver):
+        return "applied", None
+    for el in driver.find_elements(By.CSS_SELECTOR, CTA):
+        if not el.is_displayed() or not el.is_enabled():
+            continue
+        label = " ".join((el.text or el.get_attribute("aria-label") or "").lower().split())
+        if "easy apply" in label:
+            return "Easy Apply", el
+        if label in APPLY or label.startswith(("apply to ", "apply on ", "apply for ")):
+            return "external", el
+    return False
+
+
+def external_destination(driver, before, old_url):
+    new = [handle for handle in driver.window_handles if handle not in before]
+    if new and driver.current_window_handle != new[-1]:
+        driver.switch_to.window(new[-1])
+    url = driver.current_url
+    if url.startswith(("https://", "http://")) and not linkedin_url(url):
+        return url
+    # LinkedIn sometimes puts its external link in a confirmation dialog.
+    dialog = visible(driver, "[role=dialog]")
+    if dialog and url == old_url:
+        link = action(dialog, {"continue", "continue to application", "apply on company website"}, "a[href]")
+        if link:
+            link.click()
+    return False
+
+
+def posting_id(url, site):
+    address = urlsplit(url)
+    if site == "Greenhouse":
+        match = re.search(r"/jobs/(\d+)/?$", address.path)
+        if match:
+            return match[1]
+        if address.path.rstrip("/") == "/embed/job_app":
+            token = parse_qs(address.query).get("token", [""])[0]
+            return token if token.isdigit() else None
+    if site == "Lever":
+        match = re.fullmatch(r"/[^/]+/([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})(?:/apply)?/?", address.path)
+        if match:
+            return match[1]
+    return None
+
+
+def employer_form(driver):
+    site = provider(driver.current_url)
+    if not site:
+        # Some employers embed their Greenhouse board in a careers page.
+        for frame in driver.find_elements(By.CSS_SELECTOR, "iframe[src]"):
+            src = frame.get_attribute("src")
+            if provider(src) == "Greenhouse" and posting_id(src, "Greenhouse") and frame.is_displayed():
+                driver.switch_to.frame(frame)
+                return "Greenhouse", wait(driver, lambda b: visible(b, FORMS["Greenhouse"]))
+        return None, None
+
+    job = posting_id(driver.current_url, site)
+    if not job:
+        return None, None
+
+    def form_or_link(browser):
+        form = visible(browser, FORMS[site])
+        if form:
+            return "form", form
+        link = action(browser, APPLY, ".posting-btn-submit, a[href$='/apply'], a[href*='#app'], button")
+        if link:
+            url = link.get_attribute("href")
+            if not url or (provider(url) == site and posting_id(url, site) == job):
+                return "open", link
+        return False
+    kind, element = wait(driver, form_or_link)
+    if kind == "open":
+        element.click()
+        element = wait(driver, lambda b: visible(b, FORMS[site]))
+    if posting_id(driver.current_url, site) != job:
+        return None, None
+    return site, element
+
+
+def fill_form(form, site, profile):
+    for key, selector in FIELDS[site].items():
+        if not profile.get(key):
+            continue
+        for field in form.find_elements(By.CSS_SELECTOR, selector):
+            if not field.is_enabled() or field.get_property("value") or field.get_dom_attribute("readonly") is not None:
+                continue
+            if field.is_displayed() or key == "resume":
+                field.send_keys(profile[key])
+                break
+
+
+def missing(driver, form):
+    return driver.execute_script("""
+        const form = arguments[0];
+        const label = f => f.labels?.[0]?.innerText || f.getAttribute('aria-label') ||
+            document.getElementById(f.getAttribute('aria-labelledby'))?.innerText || f.name || 'required field';
+        const answered = f => {
+            if (['radio', 'checkbox'].includes(f.type)) return f.checked;
+            if (f.type === 'file') return f.files.length > 0;
+            if (f.getAttribute('role') === 'combobox' && f.closest('.select__control')
+                ?.querySelector('.select__single-value, .select__multi-value')) return true;
+            return Boolean(f.value?.trim());
+        };
+        for (const f of form.querySelectorAll('input, select, textarea')) {
+            if (f.disabled || f.type === 'hidden') continue;
+            if ((f.willValidate && !f.validity.valid) || f.getAttribute('aria-invalid') === 'true' ||
+                (f.getAttribute('aria-required') === 'true' && !answered(f))) return label(f);
+        }
+        // Both providers also mark some required questions on a group, not an input.
+        const groups = form.querySelectorAll('[role=group][aria-required=true], .application-question:has(.application-label .required)');
+        for (const group of groups) {
+            const fields = group.querySelectorAll('input:not([type=hidden]):not(:disabled), select, textarea');
+            if (fields.length && ![...fields].some(answered) &&
+                !group.querySelector('button[aria-label*="remove" i], .file-upload__filename')) {
+                return group.querySelector('.application-label')?.innerText || label(group);
+            }
+        }
+        return '';
+    """, form)
+
+
+def receipt(driver):
+    # Limit free-text checks to visible acknowledgements, not the description or page source.
+    selector = "h1, h2, h3, [role=alert], [role=status], .artdeco-toast-item__message, " \
+               ".application-confirmation, #application_confirmation, .postings-application-confirmation"
+    for element in driver.find_elements(By.CSS_SELECTOR, selector):
+        if element.is_displayed() and re.search(
+                r"application (was |has been )?(sent|submitted|received)|"
+                r"(received|submitted) your application|thank(s| you) for applying",
+                element.text, re.I):
+            return True
+    return False
+
+
+def handoff(driver, db, job_id, reason, interactive):
+    url = driver.current_url
+    print(f"  {reason} — {url}")
+    if not interactive:
+        with db:
+            db.execute("INSERT OR IGNORE INTO jobs(job_id,status,url) VALUES (?, 'skipped', ?)", (job_id, url))
+        return "skipped"
+    if not reserve(db, job_id, url):
+        return "already recorded"
+    print("  Finish in the browser. Once done, choose the result in this terminal.")
+    answer = input("  [a] Submitted and confirmed, [s] skipped without submitting, [Enter] unsure: ").strip().lower()
+    status = {"a": "reported submitted", "s": "skipped"}.get(answer, "unconfirmed")
+    record(db, job_id, status, url)
+    return status
+
+
+def processing_error(driver):
+    return visible(driver, "[role=dialog] [aria-invalid=true], .artdeco-inline-feedback--error, "
+                           "form [aria-invalid=true], form .field-error, form .error-message")
+
+
+def verification(driver):
+    return visible(driver, "iframe[src*='hcaptcha.com'][title*='challenge' i], "
+                           "iframe[src*='recaptcha'][title*='challenge' i], "
+                           "iframe[title*='checkbox for hCaptcha' i], iframe[title='reCAPTCHA']")
+
+
+def finish_unconfirmed(db, job_id, url, interactive):
+    if interactive:
+        print("  The final button was clicked. Check the browser for a receipt or a verification step.")
+        result = input("  [a] Receipt confirmed, [Enter] keep unconfirmed: ").strip().lower()
+        if result == "a":
+            record(db, job_id, "reported submitted", url)
+            return "reported submitted"
+    return "unconfirmed"
+
+
+def complete_form(driver, db, job_id, site, form, options):
+    if site != "Easy Apply":
+        origin = driver.execute_script("return location.href")
+        if provider(origin) != site or not posting_id(origin, site):
+            return handoff(driver, db, job_id, "The employer redirected the form", options.assist)
+        fill_form(form, site, options.profile_data)
+    for _ in range(12):
+        field = missing(driver, form)
+        final = action(form, SUBMIT)
+        if site == "Lever" and not final:
+            final = action(form, {"submit"}, "button[type=submit], input[type=submit]")
+        if field or (final and not final.is_enabled()):
+            return handoff(driver, db, job_id, f"Check {field or 'the disabled submit button'}", options.assist)
+        if final:
+            if verification(driver):
+                return handoff(driver, db, job_id, "Complete the employer verification", options.assist)
+            if options.review:
+                return handoff(driver, db, job_id, "Application ready to review and submit", True)
+            url = driver.current_url
+            if not reserve(db, job_id, url):
+                return "already recorded"
+            final.click()
             try:
-                discard = WebDriverWait(self.driver, 10).until(
-                    EC.element_to_be_clickable((By.XPATH, "//button[@data-test-modal-close-btn]")))
-                discard.send_keys(Keys.RETURN)
-                discard_confirm = WebDriverWait(self.driver, 10).until(
-                    EC.element_to_be_clickable((By.XPATH, "//button[@data-test-dialog-primary-btn]")))
-                discard_confirm.send_keys(Keys.RETURN)
-            except NoSuchElementException:
-                print('You already applied to this job, go to next...')
-            except Exception:
-                print('Moving to next Job')
-
-    def click_submit_button(self):
-        for _ in range(7):
-            submit = self.driver.find_element(By.CLASS_NAME,
-                                              'artdeco-button.artdeco-button--2.artdeco-button--primary.ember-view')
-            time.sleep(1)
-
-            # Get the text of specific elements on the page
-            initial_results_texts = [element.text.strip() for element in
-                                     self.driver.find_elements(By.CLASS_NAME, 'pl3.t-14.t-black--light')]
-            time.sleep(1)  # Add a short delay to allow the page to load
-            submit.click()
-            # Refresh the elements to ensure we are not referencing stale elements
-            updated_results_texts = [element.text.strip() for element in
-                                     self.driver.find_elements(By.CLASS_NAME, 'pl3.t-14.t-black--light')]
-
-            if '100%' in updated_results_texts:
-                print("Updated value is 100. Clicking the submit button 2 more times.")
-                for _ in range(2):
-                    submit = self.driver.find_element(By.CLASS_NAME,
-                                                      'artdeco-button.artdeco-button--2.artdeco-button--primary.ember-view')
-                    submit.click()
-                    time.sleep(1)
-            else:
-                print("Checking Progress Bar.")
-
-            time.sleep(1)
-            if initial_results_texts == updated_results_texts:
-                print('No changes occurred after clicking submit. Stopping the application process.')
-                return  # Exit the function if no changes occurred
+                def result(browser):
+                    if receipt(browser):
+                        return "submitted"
+                    if processing_error(browser):
+                        return "rejected"
+                    return "verification" if verification(browser) else False
+                outcome = wait(driver, result, 12)
+            except TimeoutException:
+                outcome = "unconfirmed"
+            if outcome in {"unconfirmed", "verification"}:
+                return finish_unconfirmed(db, job_id, url, options.assist)
+            if outcome == "rejected":
+                record(db, job_id, "skipped", url)
+                return handoff(driver, db, job_id, "The form flagged a field for correction", options.assist)
+            record(db, job_id, outcome, url)
+            return outcome
+        advance = action(form, NEXT) if site == "Easy Apply" else None
+        if not advance or not advance.is_enabled():
+            return handoff(driver, db, job_id, "This form needs a manual step", options.assist)
+        # A modal may be reused across steps or replaced completely.
+        old_text = form.text
+        advance.click()
+        def changed(browser):
+            current = visible(browser, FORMS[site])
+            return current if current and (current.text != old_text or processing_error(browser)) else False
+        try:
+            form = wait(driver, changed)
+        except TimeoutException:
+            return handoff(driver, db, job_id, "The application did not advance", options.assist)
+        if processing_error(driver):
+            return handoff(driver, db, job_id, "The form needs an answer", options.assist)
+    return handoff(driver, db, job_id, "Review the remaining application steps", options.assist)
 
 
-    def quit_driver(self):
-        self.driver.quit()
+def apply_job(driver, db, job_id, options):
+    url = f"{LINKEDIN}/jobs/view/{job_id}/"
+    driver.get(url)
+    try:
+        site, button = wait(driver, job_action)
+    except TimeoutException:
+        print(f"  No available Apply button at {url}")
+        return "skipped"
+    if site == "applied":
+        if reserve(db, job_id, url):
+            record(db, job_id, "already applied", url)
+        return "already applied"
+    print(f"  {driver.title or url}")
+    before, old_url = set(driver.window_handles), driver.current_url
+    button.click()
+    if site == "Easy Apply":
+        try:
+            form = wait(driver, lambda b: visible(b, FORMS[site]))
+        except TimeoutException:
+            return handoff(driver, db, job_id, "LinkedIn needs an extra application step", options.assist)
+    else:
+        try:
+            wait(driver, lambda b: external_destination(b, before, old_url), 12)
+            site, form = employer_form(driver)
+        except TimeoutException:
+            driver.switch_to.default_content()
+            site, form = None, None
+        if not form:
+            return handoff(driver, db, job_id, "Employer application needs your input", options.assist)
+    print(f"  {site}")
+    return complete_form(driver, db, job_id, site, form, options)
+
+
+def run(driver, db, options):
+    sign_in(driver)
+    seen, counts = set(), Counter()
+    try:
+        for page in range(options.pages):
+            driver.get(search_url(options.keywords, options.location, page))
+            ids = [job for job in collect_page(driver) if job not in seen]
+            if not ids:
+                break
+            for job_id in ids:
+                seen.add(job_id)
+                existing = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if existing and existing[0] in LOCKED:
+                    counts["previously recorded"] += 1
+                    continue
+                print(f"LinkedIn job {job_id}", flush=True)
+                with job_tab(driver):
+                    try:
+                        status = apply_job(driver, db, job_id, options)
+                    except WebDriverException as exc:
+                        print(f"  Browser error ({type(exc).__name__}): {exc.msg.splitlines()[0]}")
+                        stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                        status = stored[0] if stored else "skipped"
+                print(f"  {status}", flush=True)
+                counts[status] += 1
+    finally:
+        print("Results:", ", ".join(f"{n} {s}" for s, n in counts.items()) or "no jobs processed")
+
 
 def main():
-    username = ''
-    password = ''
-    job_search = ('Software Developer')
-    location = ''
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--keywords", default="Software Developer", help="LinkedIn job search terms")
+    parser.add_argument("--location", default="", help="City, state, or region")
+    parser.add_argument("--pages", type=int, default=3, help="Maximum search pages per run (default: 3)")
+    parser.add_argument("--profile", type=Path, help="Applicant JSON (default: ~/.job-applying/profile.json)")
+    parser.add_argument("--setup", action="store_true", help="Create or update your local applicant profile")
+    parser.add_argument("--history", action="store_true", help="List previously recorded applications and links")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
+    mode.add_argument("--unattended", action="store_true", help="Skip forms that need manual input")
+    options = parser.parse_args()
+    if options.pages < 1:
+        parser.error("--pages must be at least 1")
+    profile_path = options.profile.expanduser().resolve() if options.profile else HOME / "profile.json"
+    try:
+        if options.setup:
+            setup(profile_path)
+            return
+        HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with closing(sqlite3.connect(HOME / "history.sqlite3")) as db:
+            history(db)
+            if options.history:
+                for job_id, status, url in db.execute("SELECT job_id, status, url FROM jobs ORDER BY updated DESC"):
+                    print(f"{job_id}  {status}  {url}")
+                return
+            options.profile_data = read_profile(profile_path) if options.profile or profile_path.exists() else {}
+            options.assist = not options.unattended
+            chrome = webdriver.ChromeOptions()
+            chrome.page_load_strategy = "eager"
+            chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
+            with webdriver.Chrome(options=chrome) as driver:
+                driver.set_page_load_timeout(45)
+                run(driver, db, options)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except (OSError, ValueError, sqlite3.Error, WebDriverException, EOFError, RuntimeError) as exc:
+        sys.exit(f"Could not finish: {exc}")
 
-    linkedin_job_search = LinkedInJobSearch(username, password, job_search, location)
-    linkedin_job_search.login()
-    linkedin_job_search.click_jobs_tab()
-    linkedin_job_search.select_search_bar()
-    linkedin_job_search.job_filtering()
-    time.sleep(2)
-    linkedin_job_search.easy_Applying()
-    linkedin_job_search.quit_driver()
 
 if __name__ == "__main__":
     main()
