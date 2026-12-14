@@ -1,0 +1,261 @@
+# Automated Job Application App — User Guide
+
+Windows setup, daily commands, application modes, cover letters, and troubleshooting.
+
+## 1. Install or update
+
+Requirements: Windows, Python 3.10+, Git, Google Chrome, and an internet connection.
+
+If you already have the repository in your home directory, open PowerShell:
+
+```powershell
+cd "$env:USERPROFILE\job-applying-runner"
+git fetch origin
+git switch feature/stable-application-runner
+git pull
+py -m pip install -r requirements.txt
+```
+
+For a new installation, clone the repository first (GitHub authentication may be necessary):
+
+```powershell
+cd "$env:USERPROFILE"
+git clone --branch feature/stable-application-runner https://github.com/DominicD213/Automated_job_applying.git job-applying-runner
+cd job-applying-runner
+py -m pip install -r requirements.txt
+```
+
+Do not clone again if the folder already exists. Run subsequent commands from inside the repository.
+
+## 2. Configure your applicant profile
+
+```powershell
+py main.py --setup
+```
+
+Enter your first name, last name, email address, phone number and full local resume path. Press Enter to retain an existing value. For example, if the updated resume is in Downloads, provide its full path when prompted.
+
+The profile is saved locally at `%USERPROFILE%\.job-applying\profile.json`. Keep your profile, resume, browser data and answers out of Git. Update setup whenever your personal information or resume changes.
+
+## 3. Choose an application mode
+
+### LinkedIn and company websites (recommended for assisted review)
+
+```powershell
+py main.py --career-fit --company-sites --pages 3 --review
+```
+
+Searches configured employer boards first, then LinkedIn. Both LinkedIn Easy Apply and standard Apply are supported; neither receives a ranking preference. Review and submit applications yourself. Sign in through the Chrome window when requested.
+
+### LinkedIn only, both application methods
+
+```powershell
+py main.py --career-fit --pages 3 --review
+```
+
+Add `--skip-incomplete` if you want to avoid manual handoffs for incomplete LinkedIn forms.
+
+### Company websites only (assisted)
+
+```powershell
+py main.py --career-fit --company-only --review
+```
+
+No LinkedIn login is needed. The default boards are Axon, Verkada, Palantir, Bandwidth and PagerDuty. Other Greenhouse, Lever and Ashby boards can be configured using repeatable `--board` arguments.
+
+**Important:** Do not add `--skip-incomplete` to assisted company-site commands if you want to complete external forms. The flag disables manual handoffs, so the current assisted employer workflow skips those forms. Use autonomous mode for automatic preparation with skip behavior.
+
+### Easy Apply only (optional)
+
+```powershell
+py main.py --career-fit --easy-apply-only --pages 3 --review
+```
+
+This restricts LinkedIn searches to Easy Apply and verifies the actual button. It is not the default and cannot be combined with company-board or autonomous modes.
+
+### North Carolina only
+
+Add `--no-remote` to a career-fit or autonomous command to omit the additional remote search. For example:
+
+```powershell
+py main.py --career-fit --company-sites --no-remote --pages 3 --review
+```
+
+### Custom job search
+
+```powershell
+py main.py --career-fit --keywords "Solutions Engineer" --location "North Carolina" --pages 3 --review
+```
+
+### Specific employer posting
+
+```powershell
+py main.py --apply-url "PASTE_REAL_EMPLOYER_JOB_URL_HERE" --review
+```
+
+Replace the placeholder with an actual employer job URL. This opens the exact posting and bypasses the discovery filters. Multiple URLs can be supplied with repeatable `--apply-url` flags or a text file using `--urls-file employer_urls.txt`.
+
+## 4. Autonomous employer applications
+
+Start with a preparation-only test:
+
+```powershell
+py main.py --auto-apply --skip-incomplete --cover-letters --auto-limit 5
+```
+
+This attempts up to five matching direct employer-board jobs, fills recognized fields, generates cover letters if requested and records the outcome. It does not click final Submit. Prepared forms may not persist after browser tabs close.
+
+Inspect the results and cover letters. Only after verifying your profile, answers and the form behavior, explicitly enable submission where the employer permits automation:
+
+```powershell
+py main.py --auto-apply --submit-approved --skip-incomplete --cover-letters --retry-queued --auto-limit 10
+```
+
+This attempts up to ten jobs, not necessarily ten successful applications. Only recognized, complete Greenhouse, Lever and Ashby forms passing the submission checks are eligible. Unfamiliar questions, verification, legal attestations and unsupported forms are not guessed or bypassed. A submission with no confirmed receipt is never automatically retried.
+
+Autonomous mode currently does not search LinkedIn or automatically complete Workday/iCIMS forms. Use assisted mode for those sites.
+
+## 5. Career filters
+
+| Preference | Default |
+| --- | --- |
+| Minimum annual base salary | $110,000 |
+| Preferred annual base salary | $140,000 |
+| Target annual total compensation or OTE | $200,000 |
+| Location | North Carolina plus optional US remote |
+| Preferred experience | 2–5 years |
+| Maximum stated travel | 75% |
+| Employment | Full-time search/filter where available |
+| Undisclosed salary | Retained for consideration |
+
+Experience and degree requirements are ranking signals rather than guaranteed eligibility checks. Missing or ambiguous salary data is retained. Review remote eligibility and actual qualifications before applying.
+
+Target roles include Solutions Engineer, Field Solutions Engineer, Pre-Sales Engineer, Enterprise Solutions Engineer, Mission Engineer, Sales Engineer, Technical Solutions Engineer, Forward Deployed Engineer, Customer Engineer, Systems Engineer, Solutions Architect, Channel Sales Engineer, AI Solutions Engineer, Technical Solutions Consultant and IoT Solutions Engineer.
+
+## 6. Application workflow
+
+1. Discover jobs through the selected source.
+2. Apply career filters and rank matching opportunities.
+3. Check application history for recognized duplicates.
+4. Find the Apply or Easy Apply control, including alternate labels and delayed controls.
+5. Open the application and fill recognized fields where supported.
+6. Generate a tailored cover letter in autonomous mode if a recognized field requests it.
+7. Review or submit only as allowed by the selected mode.
+8. Record the outcome and continue. Incomplete jobs can be skipped or queued.
+
+## 7. Terminal controls
+
+When prompted in assisted mode:
+
+| Input | Action |
+| --- | --- |
+| `f` | Autofill the current external employer form (where offered) |
+| `a` | Report that submission was confirmed |
+| `s` | Skip without submitting |
+| Enter | Mark the outcome uncertain |
+| Ctrl+C | Stop the runner |
+
+Read the actual prompt; available options differ by step. Do not mark a job submitted unless you have seen an employer receipt. Advance complex forms manually in Chrome, then request autofill again where available.
+
+## 8. Application history and review queue
+
+```powershell
+py main.py --history
+py main.py --review-queue
+```
+
+Previously skipped autonomous jobs can be reconsidered using:
+
+```powershell
+py main.py --auto-apply --retry-skipped --cover-letters
+```
+
+Use `--retry-queued` to revisit queued jobs after adding answers or testing preparation. Unconfirmed submissions remain protected from automatic retries. Recognized duplicates are blocked, but differently formatted URLs for the same vacancy may evade matching.
+
+## 9. Customized cover letters and approved answers
+
+Use `--cover-letters` with autonomous mode. The local, template-based generator extracts real resume experience and ranks it against the job description. It supports DOCX, PDF and TXT resumes, fills recognized cover letter text fields, and generates DOCX or PDF attachments when compatible. It does not need an AI API key. Review generated drafts before enabling submission.
+
+Open the local output folder:
+
+```powershell
+explorer "$env:USERPROFILE\.job-applying\cover_letters"
+```
+
+The optional local answer bank is `%USERPROFILE%\.job-applying\answers.json`. Create a JSON object mapping exact question labels to your own truthful text answers. Example structure (replace the placeholder before use):
+
+```json
+{
+  "What is your preferred work location?": "REPLACE WITH YOUR ACTUAL ANSWER"
+}
+```
+
+Unknown questions and sensitive attestations still need review. Never commit the answer bank to GitHub.
+
+## 10. Command reference
+
+| Argument | Purpose |
+| --- | --- |
+| --setup | Update local applicant profile |
+| --profile PATH | Use another applicant JSON file |
+| --career-fit | Enable career filters |
+| --keywords TEXT | Override default job titles |
+| --location TEXT | Specify job search location |
+| --min-base 110000 | Minimum stated annual base salary |
+| --preferred-base 140000 | Preferred annual base salary |
+| --target-comp 200000 | Target annual total compensation |
+| --max-travel 75 | Maximum stated travel percentage |
+| --company-sites | Include configured employer boards |
+| --company-only | Exclude LinkedIn |
+| --board greenhouse:axon | Set a public employer board; repeat to add more |
+| --company-limit 30 | Limit assisted company-board jobs |
+| --easy-apply-only | Optional LinkedIn-only Easy Apply restriction |
+| --apply-url URL | Open a specific external posting |
+| --urls-file PATH | Read employer posting URLs from a text file |
+| --auto-apply | Autonomous employer-board preparation |
+| --submit-approved | Explicitly allow final submission in autonomous mode |
+| --skip-incomplete | Skip incomplete jobs instead of pausing or queuing; disables assisted handoffs |
+| --cover-letters | Generate tailored cover letters in autonomous mode |
+| --answers PATH | Use an alternative local approved-answer JSON |
+| --no-remote | Omit additional remote search |
+| --pages 3 | Search three pages per LinkedIn query |
+| --auto-limit 10 | Attempt up to ten autonomous jobs (1–25) |
+| --auto-delay 5 | Seconds between autonomous attempts (3–300) |
+| --retry-skipped | Reconsider skipped autonomous jobs |
+| --retry-queued | Reconsider queued autonomous jobs |
+| --retries 2 | Transient preparation retries (0–3) |
+| --review | Require manual final review |
+| --unattended | Legacy non-career mode; not compatible with career-fit or employer-board modes |
+| --history | Show recorded application history |
+| --review-queue | Show unresolved employer applications |
+
+For the latest supported flags:
+
+```powershell
+py main.py --help
+```
+
+## 11. Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| Git says it is not a repository | Change into the repository directory from Step 1 |
+| Missing Python packages | Run py -m pip install -r requirements.txt |
+| Chrome cannot launch | Check that Chrome is installed and close any conflicting runner session |
+| LinkedIn login required | Sign in through Chrome; do not bypass verification |
+| Resume not found | Run py main.py --setup and supply its correct full path |
+| Apply button not found | Update the branch; the locator checks alternate controls and retries |
+| Incomplete form | Finish manually in assisted mode, or use autonomous skip/queue settings |
+| No matching jobs | Check keywords, location, salary thresholds and board selection |
+| Browser session crashes | Restart the command; recorded history is preserved |
+| Want to stop | Press Ctrl+C |
+
+## 12. Testing and limitations
+
+```powershell
+py -m unittest discover -v
+```
+
+The GitHub Actions verification workflow runs regression tests, read-only public employer connectivity checks and controlled browser form tests. These do not submit real applications. Live authenticated LinkedIn behavior, actual employer-specific form completion, Windows browser compatibility and final real-world submissions require separate validation. Respect each site's restrictions on automated use.
+
+See also [Stable runner](STABLE_RUNNER.md), [Autonomous mode](AUTONOMOUS.md) and [Company sites](COMPANY_SITES.md).
