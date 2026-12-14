@@ -12,6 +12,7 @@ import sys
 import time
 from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved
 from collections import Counter
+from apply_discovery import search_apply, click_apply, discover
 from cover_letters import resume_lines, make_letter, save_letter
 from company_sites import Job
 from career_filters import QUERIES, assess, posting_details
@@ -22,7 +23,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from selenium import webdriver
 from selenium.common.exceptions import (
-    NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException, InvalidSessionIdException,
+    NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException, InvalidSessionIdException, ElementClickInterceptedException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webelement import WebElement
@@ -255,19 +256,7 @@ def applied(driver):
 def job_action(driver):
     if applied(driver):
         return "applied", None
-    # Check explicit LinkedIn controls first, then exact accessible labels in
-    # the main job content. Avoid unrelated links and disabled controls.
-    for selector in (CTA, "main button, main a[href], main [role=button], [role=main] button, [role=main] a[href], [role=main] [role=button]"):
-        for el in driver.find_elements(By.CSS_SELECTOR, selector):
-            if not el.is_displayed() or not el.is_enabled() or el.get_attribute("aria-disabled") == "true":
-                continue
-            labels = [" ".join((value or "").lower().split()) for value in
-                      (el.text, el.get_attribute("aria-label"), el.get_attribute("title"))]
-            if any(label == "easy apply" or label.startswith("easy apply to ") for label in labels):
-                return "Easy Apply", el
-            if any(label in APPLY or label.startswith(("apply to ", "apply on ", "apply for ")) for label in labels):
-                return "external", el
-    return False
+    return discover(driver, linkedin=True) or False
 
 
 def external_destination(driver, before, old_url):
@@ -280,7 +269,7 @@ def external_destination(driver, before, old_url):
     # LinkedIn sometimes puts its external link in a confirmation dialog.
     dialog = visible(driver, "[role=dialog]")
     if dialog and url == old_url:
-        link = action(dialog, {"continue", "continue to application", "apply on company website"}, "a[href]")
+        link = action(dialog, {"continue", "continue to application", "apply on company website", "apply on employer website", "go to company website"}, "a[href], button, [role=button]")
         if link:
             link.click()
     return False
@@ -321,7 +310,8 @@ def employer_form(driver):
         form = visible(browser, FORMS[site])
         if form:
             return "form", form
-        link = action(browser, APPLY, ".posting-btn-submit, a[href$='/apply'], a[href*='#app'], button")
+        result = discover(browser)
+        link = result[1] if result else None
         if link:
             url = link.get_attribute("href")
             if not url or (provider(url) == site and posting_id(url, site) == job):
@@ -329,7 +319,7 @@ def employer_form(driver):
         return False
     kind, element = wait(driver, form_or_link)
     if kind == "open":
-        element.click()
+        click_apply(driver, element)
         element = wait(driver, lambda b: visible(b, FORMS[site]))
     if posting_id(driver.current_url, site) != job:
         return None, None
@@ -738,7 +728,7 @@ def apply_job(driver, db, job_id, options):
             return "filtered"
         print(f"  Fit score {decision.score}: " + "; ".join(decision.notes))
     try:
-        site, button = wait(driver, job_action, 20)
+        site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=20)
     except TimeoutException:
         print(f"  No available Apply button at {url}")
         print(f"  Browser URL: {driver.current_url}")
@@ -753,7 +743,17 @@ def apply_job(driver, db, job_id, options):
         return "already applied"
     print(f"  {driver.title or url}")
     before, old_url = set(driver.window_handles), driver.current_url
-    button.click()
+    try:
+        click_apply(driver, button)
+    except (StaleElementReferenceException, ElementClickInterceptedException):
+        try:
+            site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=8)
+            if site == "applied":
+                record(db, job_id, "already applied", url)
+                return "already applied"
+            click_apply(driver, button)
+        except (TimeoutException, StaleElementReferenceException, ElementClickInterceptedException):
+            return handoff(driver, db, job_id, "Apply control disappeared or was obstructed", options.assist)
     if site == "Easy Apply":
         try:
             form = wait(driver, lambda b: visible(b, FORMS[site]))
