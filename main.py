@@ -228,13 +228,21 @@ def job_tab(driver):
     try:
         yield
     finally:
-        for handle in set(driver.window_handles) - existing:
-            try:
-                driver.switch_to.window(handle)
-                driver.close()
-            except NoSuchWindowException:
-                pass
-        driver.switch_to.window(original)
+        # Cleanup must not mask the original form error or destroy the search tab.
+        try:
+            for handle in set(driver.window_handles) - existing:
+                try:
+                    driver.switch_to.window(handle)
+                    driver.close()
+                except WebDriverException:
+                    pass
+            remaining = driver.window_handles
+            if original in remaining:
+                driver.switch_to.window(original)
+            elif remaining:
+                driver.switch_to.window(remaining[0])
+        except WebDriverException:
+            pass
 
 
 def applied(driver):
@@ -574,6 +582,9 @@ def incomplete(db, key, url, reason, options):
         return row[0]
     if options.skip_incomplete:
         record(db, key, "skipped incomplete", url)
+        db.execute("CREATE TABLE IF NOT EXISTS application_skips (job_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+        with db:
+            db.execute("INSERT OR REPLACE INTO application_skips(job_id,reason) VALUES(?,?)", (key, reason))
         clear_queue(db, key)
         print("  Skipped: " + reason, flush=True)
         return "skipped incomplete"
@@ -624,6 +635,10 @@ def run_autonomous(driver, db, options):
                         driver.get(job.url)
                         form, reason = prepare(driver, job.url, options.profile_data, answers, wait,
                                                job=job, letter_directory=HOME / "cover_letters" if options.cover_letters else None)
+                        if not form and reason == "Application form not recognized" and attempt < options.retries:
+                            print(f"  Retrying slow application form ({attempt + 1}/{options.retries})", flush=True)
+                            time.sleep(min(2 ** attempt, 5))
+                            continue
                         break
                     except (TimeoutException, StaleElementReferenceException, NoSuchWindowException) as exc:
                         reason = "Pre-submission browser error: " + type(exc).__name__
@@ -893,8 +908,9 @@ def main():
                     print(f"{job_id} | {reason} | {url}")
                 return
             if options.history:
-                for job_id, status, url in db.execute("SELECT job_id, status, url FROM jobs ORDER BY updated DESC"):
-                    print(f"{job_id}  {status}  {url}")
+                db.execute("CREATE TABLE IF NOT EXISTS application_skips (job_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
+                for job_id, status, url, reason in db.execute("SELECT jobs.job_id, jobs.status, jobs.url, CASE WHEN jobs.status=\'skipped incomplete\' THEN application_skips.reason ELSE NULL END FROM jobs LEFT JOIN application_skips ON jobs.job_id=application_skips.job_id ORDER BY jobs.updated DESC"):
+                    print(f"{job_id}  {status}  {url}" + (f"  | {reason}" if reason else ""))
                 return
             options.profile_data = read_profile(profile_path) if options.profile or profile_path.exists() else {}
             options.assist = not (options.unattended or options.skip_incomplete)
