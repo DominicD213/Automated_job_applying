@@ -6,7 +6,6 @@ relevance ranking, never as instructions. Only existing resume claims are used.
 import re
 import hashlib
 from pathlib import Path
-from collections import Counter
 from zipfile import ZipFile
 from xml.etree import ElementTree as ET
 
@@ -78,6 +77,16 @@ def save_letter(directory, job, text, extension="txt"):
     path = directory / f"{stem}-{tag}.{extension}"
     if extension == "txt":
         path.write_text(text, encoding="utf-8")
+    elif extension == "pdf":
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+        from xml.sax.saxutils import escape
+        style = getSampleStyleSheet()["BodyText"]
+        story = []
+        for part in text.strip().split("\n\n"):
+            story.append(Paragraph(escape(part).replace("\n", "<br/>"), style))
+            story.append(Spacer(1, 12))
+        SimpleDocTemplate(str(path)).build(story)
     elif extension == "docx":
         from docx import Document
         from docx.shared import Pt
