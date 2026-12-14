@@ -9,6 +9,8 @@ import json
 import re
 import sqlite3
 import sys
+import time
+from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved
 from collections import Counter
 from career_filters import QUERIES, assess, posting_details
 from company_sites import DEFAULT_BOARDS, https_url, identity, platform, parse_board, ranked_jobs, fill_current_step
@@ -557,6 +559,69 @@ def review_employer(driver, db, job_id, options):
     return status
 
 
+def run_autonomous(driver, db, options):
+    """Batch discovery, preparation and optional submission on supported employer sites."""
+    ensure_queue(db)
+    answers = load_answers(options.answers or HOME / "answers.json")
+    required = ("first_name", "last_name", "email", "phone", "resume")
+    if any(not options.profile_data.get(k) for k in required):
+        raise ValueError("Run --setup and complete your applicant profile before --auto-apply.")
+    jobs = ranked_jobs(options.board or DEFAULT_BOARDS, options)
+    counts = Counter()
+    attempted = 0
+    driver.get("about:blank")
+    for score, job, notes in jobs:
+        key = identity(job.url)
+        if not key or external_recorded(db, job.url):
+            counts["previously recorded"] += 1
+            continue
+        if attempted >= options.auto_limit:
+            break
+        attempted += 1
+        print(f"Employer job {attempted}: {job.title} | {job.company} | {job.location} | fit {score}", flush=True)
+        try:
+            with job_tab(driver):
+                driver.get(job.url)
+                form, reason = prepare(driver, job.url, options.profile_data, answers, wait)
+                if not form or not options.submit_approved:
+                    reason = reason or "Prepared successfully; submission not enabled"
+                    enqueue(db, key, job.url, reason)
+                    print("  Queued: " + reason, flush=True)
+                    counts["needs review"] += 1
+                    continue
+                # Recheck the identity and form immediately before the final click.
+                if not eligible_url(driver.current_url, key) or challenge(driver) or unresolved(autonomous_fields(driver, form)):
+                    enqueue(db, key, job.url, "Final safety check failed")
+                    counts["needs review"] += 1
+                    continue
+                final = autonomous_button(driver, form, SUBMIT_LABELS)
+                if not final:
+                    enqueue(db, key, job.url, "Final submit control changed")
+                    counts["needs review"] += 1
+                    continue
+                if external_recorded(db, job.url) or not reserve(db, key, job.url):
+                    counts["previously recorded"] += 1
+                    continue
+                # Reserve before clicking; a crash or missing receipt must never cause a retry.
+                try:
+                    final.click()
+                    wait(driver, receipt, 15)
+                except (TimeoutException, WebDriverException):
+                    enqueue(db, key, job.url, "Submission unconfirmed; verify with employer before retrying")
+                    counts["unconfirmed"] += 1
+                    continue
+                record(db, key, "submitted", job.url)
+                clear_queue(db, key)
+                counts["submitted"] += 1
+                print("  Submission receipt detected.", flush=True)
+        except WebDriverException as exc:
+            enqueue(db, key, job.url, "Browser error: " + type(exc).__name__)
+            counts["needs review"] += 1
+        finally:
+            time.sleep(options.auto_delay)
+    print("Autonomous results:", ", ".join(f"{n} {status}" for status, n in counts.items()) or "no matching jobs")
+
+
 def run_company_sites(driver, db, options):
     counts = Counter()
     direct = list(options.apply_url)
@@ -707,10 +772,25 @@ def main():
     parser.add_argument("--apply-url", action="append", default=[], help="Open an exact employer job/application URL (repeatable)")
     parser.add_argument("--urls-file", type=Path, help="Text file of employer job URLs, one per line")
     parser.add_argument("--company-limit", type=int, default=30, help="Maximum ranked board jobs to review per run (default 30)")
+    parser.add_argument("--auto-apply", action="store_true", help="Batch discover and prepare employer applications; no submission unless explicitly enabled")
+    parser.add_argument("--submit-approved", action="store_true", help="Opt in to final submission only on recognized complete employer forms")
+    parser.add_argument("--answers", type=Path, help="Local JSON of exact question labels and user-approved answers")
+    parser.add_argument("--auto-limit", type=int, default=10, help="Maximum applications attempted in one autonomous run (1-25)")
+    parser.add_argument("--auto-delay", type=float, default=5, help="Seconds between employer applications (minimum 3)")
+    parser.add_argument("--review-queue", action="store_true", help="List unresolved employer applications and their URLs")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
     mode.add_argument("--unattended", action="store_true", help="Skip forms that need manual input")
     options = parser.parse_args()
+    if options.submit_approved and (not options.auto_apply or options.review):
+        parser.error("--submit-approved requires --auto-apply without --review")
+    if options.auto_apply:
+        if options.company_sites or options.apply_url or options.urls_file or options.unattended:
+            parser.error("--auto-apply searches configured employer boards only; use --board to select boards")
+        if not 1 <= options.auto_limit <= 25 or not 3 <= options.auto_delay <= 300:
+            parser.error("--auto-limit must be 1-25 and --auto-delay must be 3-300 seconds")
+        options.company_only = True
+        options.career_fit = True
     if options.pages < 1:
         parser.error("--pages must be at least 1")
     if options.board:
@@ -741,6 +821,11 @@ def main():
         HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(HOME / "history.sqlite3")) as db:
             history(db)
+            if options.review_queue:
+                ensure_queue(db)
+                for job_id, url, reason in db.execute("SELECT job_id,url,reason FROM employer_review ORDER BY updated DESC"):
+                    print(f"{job_id} | {reason} | {url}")
+                return
             if options.history:
                 for job_id, status, url in db.execute("SELECT job_id, status, url FROM jobs ORDER BY updated DESC"):
                     print(f"{job_id}  {status}  {url}")
@@ -752,6 +837,9 @@ def main():
             chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
             with webdriver.Chrome(options=chrome) as driver:
                 driver.set_page_load_timeout(45)
+                if options.auto_apply:
+                    run_autonomous(driver, db, options)
+                    return
                 if employer_mode:
                     run_company_sites(driver, db, options)
                 if not options.company_only and (options.company_sites or not (options.apply_url or options.urls_file)):
