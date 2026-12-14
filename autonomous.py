@@ -41,7 +41,7 @@ def question_label(field):
     """, field)
 
 def eligible_url(url, expected):
-    return https_url(url) and platform(url) in SUPPORTED and identity(url) == expected
+    return bool(expected and expected.startswith(("greenhouse:", "lever:", "ashby:")) and https_url(url) and platform(url) in SUPPORTED and identity(url) == expected)
 
 # The browser returns structural metadata only. Page text is never executed as instructions.
 SCAN = """
@@ -160,7 +160,12 @@ def prepare(driver, url, profile, answers, wait):
     fill_answers(driver, form, answers)
     if not eligible_url(driver.current_url, key) or challenge(driver):
         return None, "Page changed or verification required"
-    issues = unresolved(fields(driver, form))
+    current_fields = fields(driver, form)
+    if not any(row["kind"] == "file" and row["value"] and re.search(r"resume|cv", row["label"] + " " + row["name"], re.I) for row in current_fields):
+        return None, "Résumé attachment could not be verified"
+    if not any(row["kind"] == "email" and row["value"].strip().lower() == profile["email"].strip().lower() for row in current_fields):
+        return None, "Applicant email could not be verified"
+    issues = unresolved(current_fields)
     if issues:
         return None, "Needs review: " + "; ".join(issues[:12])
     if not button(driver, form, SUBMIT_LABELS):
