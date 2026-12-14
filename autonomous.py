@@ -9,6 +9,7 @@ from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 
 from company_sites import identity, platform, https_url, FILL_SCRIPT
+from cover_letters import is_letter_field, make_letter, save_letter, resume_lines
 
 SUPPORTED = {"Greenhouse", "Lever", "Ashby"}
 NEXT_LABELS = {"next", "continue", "save and continue", "review application", "review your application"}
@@ -95,6 +96,27 @@ def fill_answers(driver, form, answers):
                 used += 1
     return used
 
+def fill_cover_letter(driver, form, job, profile, directory):
+    matches = [row for row in fields(driver, form) if not row["value"] and not row["readonly"]
+               and row["kind"] in {"textarea", "text", "file"}
+               and is_letter_field(row["label"], row["name"])]
+    if not matches:
+        return []
+    text = make_letter(job, profile, resume_lines(profile["resume"]))
+    saved = [save_letter(directory, job, text)]
+    for row in matches:
+        if row["kind"] == "file":
+            # Upload DOCX only when accepted or no accept restriction is declared.
+            accept = (row["element"].get_attribute("accept") or "").lower()
+            if accept and not any(x in accept for x in (".docx", "wordprocessingml", "*/*")):
+                continue
+            path = save_letter(directory, job, text, "docx")
+            row["element"].send_keys(str(path))
+            saved.append(path)
+        else:
+            row["element"].send_keys(text)
+    return saved
+
 def unresolved(rows):
     """Conservative gate: unresolved visible fields, even optional, need review unless clearly optional."""
     issues = []
@@ -124,7 +146,7 @@ def button(driver, form, labels):
             found.append(e)
     return found[0] if len(found) == 1 else None
 
-def prepare(driver, url, profile, answers, wait):
+def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None):
     """Returns (form, reason). No submission, no account creation, no guessed questions."""
     key = identity(url)
     if not eligible_url(url, key) or not eligible_url(driver.current_url, key):
@@ -158,6 +180,8 @@ def prepare(driver, url, profile, answers, wait):
             el.send_keys(profile[field_key])
             used.add(field_key)
     fill_answers(driver, form, answers)
+    if job is not None and letter_directory is not None:
+        fill_cover_letter(driver, form, job, profile, letter_directory)
     if not eligible_url(driver.current_url, key) or challenge(driver):
         return None, "Page changed or verification required"
     current_fields = fields(driver, form)
