@@ -2,6 +2,8 @@
 import html
 import json
 import re
+import time
+from urllib.error import HTTPError, URLError
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -101,28 +103,44 @@ def board_jobs(spec, fetch=None):
     }
     if fetch is None:
         def fetch(url):
-            with urlopen(Request(url, headers={"User-Agent": "CareerReview/1.0", "Accept": "application/json"}), timeout=20) as response:
-                return json.load(response)
+            for attempt in range(3):
+                try:
+                    with urlopen(Request(url, headers={"User-Agent": "CareerReview/1.0", "Accept": "application/json"}), timeout=20) as response:
+                        return json.load(response)
+                except HTTPError as exc:
+                    if exc.code not in {500, 502, 503, 504} or attempt == 2:
+                        raise
+                except (URLError, TimeoutError):
+                    if attempt == 2:
+                        raise
+                time.sleep(2 ** attempt)
     raw = fetch(endpoints[vendor])
     rows = raw if vendor == "lever" else raw["jobs"]
+    if not isinstance(rows, list):
+        raise ValueError("Unexpected public board response")
     for row in rows:
-        if vendor == "greenhouse":
-            job = Job(row["title"], slug, row.get("location", {}).get("name", ""), row["absolute_url"], plain(row.get("content")))
-        elif vendor == "lever":
-            cat = row.get("categories") or {}
-            locations = cat.get("allLocations") or [cat.get("location", "")]
-            job = Job(row["text"], slug, "; ".join(locations), row.get("hostedUrl") or row["applyUrl"],
-                      row.get("descriptionPlain") or plain(row.get("description")), cat.get("commitment", ""),
-                      row.get("workplaceType") == "remote")
-        else:
-            if row.get("isListed") is False:
-                continue
-            locations = [row.get("location", "")] + [x.get("location", "") for x in row.get("secondaryLocations", [])]
-            job = Job(row["title"], slug, "; ".join(locations), row.get("jobUrl") or row["applyUrl"],
-                      row.get("descriptionPlain") or plain(row.get("descriptionHtml")), row.get("employmentType", ""),
-                      row.get("isRemote") is True)
-        if https_url(job.url):
-            yield job
+        try:
+            if vendor == "greenhouse":
+                job = Job(row["title"], slug, row.get("location", {}).get("name", ""), row["absolute_url"], plain(row.get("content")))
+            elif vendor == "lever":
+                cat = row.get("categories") or {}
+                locations = cat.get("allLocations") or [cat.get("location", "")]
+                job = Job(row["text"], slug, "; ".join(locations), row.get("hostedUrl") or row["applyUrl"],
+                          row.get("descriptionPlain") or plain(row.get("description")), cat.get("commitment", ""),
+                          row.get("workplaceType") == "remote")
+            else:
+                if row.get("isListed") is False:
+                    continue
+                locations = [row.get("location", "")] + [x.get("location", "") for x in row.get("secondaryLocations", [])]
+                job = Job(row["title"], slug, "; ".join(locations), row.get("jobUrl") or row["applyUrl"],
+                          row.get("descriptionPlain") or plain(row.get("descriptionHtml")), row.get("employmentType", ""),
+                          row.get("isRemote") is True)
+            if https_url(job.url) and isinstance(job.title, str) and isinstance(job.location, str):
+                job.company = {"axon":"Axon", "verkada":"Verkada", "palantir":"Palantir", "bandwidth":"Bandwidth", "pagerduty":"PagerDuty"}.get(slug.lower(), slug)
+                yield job
+        except (ValueError, KeyError, TypeError, AttributeError):
+            print(f"  Ignoring malformed listing on {spec}", flush=True)
+
 
 def location_matches(job, location, include_remote):
     loc = job.location.lower()
