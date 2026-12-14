@@ -554,6 +554,11 @@ def review_employer(driver, db, job_id, options):
         status = {"a": "reported submitted", "s": "skipped"}.get(answer, "unconfirmed")
         break
     record(db, key, status, url)
+    ensure_queue(db)
+    if status == "reported submitted":
+        clear_queue(db, key)
+    elif status == "unconfirmed":
+        enqueue(db, key, url, "Manual outcome unconfirmed; verify employer receipt")
     if job_id != key:
         record(db, job_id, status, url)
     return status
@@ -574,6 +579,9 @@ def run_autonomous(driver, db, options):
         key = identity(job.url)
         if not key or external_recorded(db, job.url):
             counts["previously recorded"] += 1
+            continue
+        if not options.retry_queued and db.execute("SELECT 1 FROM employer_review WHERE job_id=?", (key,)).fetchone():
+            counts["already queued"] += 1
             continue
         if attempted >= options.auto_limit:
             break
@@ -778,10 +786,13 @@ def main():
     parser.add_argument("--auto-limit", type=int, default=10, help="Maximum applications attempted in one autonomous run (1-25)")
     parser.add_argument("--auto-delay", type=float, default=5, help="Seconds between employer applications (minimum 3)")
     parser.add_argument("--review-queue", action="store_true", help="List unresolved employer applications and their URLs")
+    parser.add_argument("--retry-queued", action="store_true", help="Reprocess unresolved forms after adding answers; never retries unconfirmed submissions")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
     mode.add_argument("--unattended", action="store_true", help="Skip forms that need manual input")
     options = parser.parse_args()
+    if options.retry_queued and not options.auto_apply:
+        parser.error("--retry-queued requires --auto-apply")
     if options.submit_approved and (not options.auto_apply or options.review):
         parser.error("--submit-approved requires --auto-apply without --review")
     if options.auto_apply:
