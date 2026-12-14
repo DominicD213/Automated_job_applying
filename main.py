@@ -235,14 +235,18 @@ def applied(driver):
 def job_action(driver):
     if applied(driver):
         return "applied", None
-    for el in driver.find_elements(By.CSS_SELECTOR, CTA):
-        if not el.is_displayed() or not el.is_enabled():
-            continue
-        label = " ".join((el.text or el.get_attribute("aria-label") or "").lower().split())
-        if "easy apply" in label:
-            return "Easy Apply", el
-        if label in APPLY or label.startswith(("apply to ", "apply on ", "apply for ")):
-            return "external", el
+    # Check explicit LinkedIn controls first, then exact accessible labels in
+    # the main job content. Avoid unrelated links and disabled controls.
+    for selector in (CTA, "main button, main a[href], main [role=button], [role=main] button, [role=main] a[href], [role=main] [role=button]"):
+        for el in driver.find_elements(By.CSS_SELECTOR, selector):
+            if not el.is_displayed() or not el.is_enabled() or el.get_attribute("aria-disabled") == "true":
+                continue
+            labels = [" ".join((value or "").lower().split()) for value in
+                      (el.text, el.get_attribute("aria-label"), el.get_attribute("title"))]
+            if any(label == "easy apply" or label.startswith("easy apply to ") for label in labels):
+                return "Easy Apply", el
+            if any(label in APPLY or label.startswith(("apply to ", "apply on ", "apply for ")) for label in labels):
+                return "external", el
     return False
 
 
@@ -465,9 +469,14 @@ def apply_job(driver, db, job_id, options):
     url = f"{LINKEDIN}/jobs/view/{job_id}/"
     driver.get(url)
     try:
-        site, button = wait(driver, job_action)
+        site, button = wait(driver, job_action, 20)
     except TimeoutException:
         print(f"  No available Apply button at {url}")
+        print(f"  Browser URL: {driver.current_url}")
+        print(f"  Page title: {driver.title}")
+        if options.review:
+            return handoff(driver, db, job_id,
+                           "Inspect this job in Chrome; the Apply control was not recognized", True)
         return "skipped"
     if site == "applied":
         if reserve(db, job_id, url):
