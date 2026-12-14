@@ -10,6 +10,7 @@ import re
 import sqlite3
 import sys
 from collections import Counter
+from career_filters import QUERIES, assess, posting_details
 from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -85,8 +86,14 @@ def linkedin_url(url):
     return host == "linkedin.com" or host.endswith(".linkedin.com")
 
 
-def search_url(keywords, location, page):
-    params = {"keywords": keywords, "f_TPR": "r2592000", "f_E": "1,2,3", "start": page * 25}
+def search_url(keywords, location, page, career_fit=False, remote=False):
+    params = {"keywords": keywords, "f_TPR": "r2592000", "start": page * 25}
+    if career_fit:
+        params["f_JT"] = "F"
+        if remote:
+            params["f_WT"] = "2"
+    else:
+        params["f_E"] = "1,2,3"
     if location:
         params["location"] = location
     return f"{LINKEDIN}/jobs/search/?{urlencode(params)}"
@@ -468,6 +475,12 @@ def complete_form(driver, db, job_id, site, form, options):
 def apply_job(driver, db, job_id, options):
     url = f"{LINKEDIN}/jobs/view/{job_id}/"
     driver.get(url)
+    if options.career_fit:
+        decision = assess(posting_details(driver, wait), options)
+        if decision.rejected:
+            print("  Filtered: " + "; ".join(decision.rejected))
+            return "filtered"
+        print(f"  Fit score {decision.score}: " + "; ".join(decision.notes))
     try:
         site, button = wait(driver, job_action, 20)
     except TimeoutException:
@@ -507,45 +520,82 @@ def run(driver, db, options):
     sign_in(driver)
     seen, counts = set(), Counter()
     try:
-        for page in range(options.pages):
-            driver.get(search_url(options.keywords, options.location, page))
-            ids = [job for job in collect_page(driver) if job not in seen]
-            if not ids:
-                break
-            for job_id in ids:
-                seen.add(job_id)
-                existing = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-                if existing and existing[0] in LOCKED:
-                    counts["previously recorded"] += 1
-                    continue
-                print(f"LinkedIn job {job_id}", flush=True)
-                with job_tab(driver):
-                    try:
-                        status = apply_job(driver, db, job_id, options)
-                    except WebDriverException as exc:
-                        print(f"  Browser error ({type(exc).__name__}): {exc.msg.splitlines()[0]}")
-                        stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-                        status = stored[0] if stored else "skipped"
-                print(f"  {status}", flush=True)
-                counts[status] += 1
+        queries = ([options.keywords] if options.keywords else QUERIES) if options.career_fit else [options.keywords or "Software Developer"]
+        searches = [(q, options.location, False) for q in queries]
+        if options.career_fit and not options.no_remote:
+            searches += [(q, "United States", True) for q in queries]
+        for keywords, location, remote in searches:
+            print(f"Search: {keywords} | {location or 'any location'}" + (" | remote" if remote else ""), flush=True)
+            for page in range(options.pages):
+                driver.get(search_url(keywords, location, page, options.career_fit, remote))
+                page_ids = collect_page(driver)
+                if not page_ids:
+                    break
+                candidates = []
+                for job_id in page_ids:
+                    if job_id in seen:
+                        continue
+                    seen.add(job_id)
+                    existing = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                    if existing and existing[0] in LOCKED:
+                        counts["previously recorded"] += 1
+                        continue
+                    score = 0
+                    if options.career_fit:
+                        try:
+                            with job_tab(driver):
+                                driver.get(f"{LINKEDIN}/jobs/view/{job_id}/")
+                                decision = assess(posting_details(driver, wait), options)
+                            if decision.rejected:
+                                print(f"  Filtered {job_id}: " + "; ".join(decision.rejected), flush=True)
+                                counts["filtered"] += 1
+                                continue
+                            score = decision.score
+                        except WebDriverException:
+                            print(f"  Could not inspect {job_id}; retaining for review.", flush=True)
+                    candidates.append((score, job_id))
+                for _, job_id in sorted(candidates, key=lambda item: -item[0]):
+                    print(f"LinkedIn job {job_id}", flush=True)
+                    with job_tab(driver):
+                        try:
+                            status = apply_job(driver, db, job_id, options)
+                        except WebDriverException as exc:
+                            print(f"  Browser error ({type(exc).__name__}): {exc.msg.splitlines()[0]}")
+                            stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                            status = stored[0] if stored else "skipped"
+                    print(f"  {status}", flush=True)
+                    counts[status] += 1
     finally:
         print("Results:", ", ".join(f"{n} {s}" for s, n in counts.items()) or "no jobs processed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--keywords", default="Software Developer", help="LinkedIn job search terms")
+    parser.add_argument("--keywords", help="LinkedIn job search terms; overrides career preset titles")
     parser.add_argument("--location", default="", help="City, state, or region")
     parser.add_argument("--pages", type=int, default=3, help="Maximum search pages per run (default: 3)")
     parser.add_argument("--profile", type=Path, help="Applicant JSON (default: ~/.job-applying/profile.json)")
     parser.add_argument("--setup", action="store_true", help="Create or update your local applicant profile")
     parser.add_argument("--history", action="store_true", help="List previously recorded applications and links")
+    parser.add_argument("--career-fit", action="store_true", help="Search high-paying customer-facing engineering jobs; always review before submission")
+    parser.add_argument("--min-base", type=int, default=110000, help="Minimum annual base salary for career-fit (default: 110000)")
+    parser.add_argument("--preferred-base", type=int, default=140000, help="Preferred annual base salary (default: 140000)")
+    parser.add_argument("--target-comp", type=int, default=200000, help="Target annual total compensation or OTE (default: 200000)")
+    parser.add_argument("--max-travel", type=int, default=75, help="Maximum stated travel percentage (default: 75)")
+    parser.add_argument("--no-remote", action="store_true", help="Omit the extra US remote search in career-fit mode")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
     mode.add_argument("--unattended", action="store_true", help="Skip forms that need manual input")
     options = parser.parse_args()
     if options.pages < 1:
         parser.error("--pages must be at least 1")
+    if options.career_fit:
+        if options.unattended:
+            parser.error("--career-fit requires manual review; do not combine with --unattended")
+        if not (0 < options.min_base <= options.preferred_base and options.target_comp > 0 and 0 <= options.max_travel <= 100):
+            parser.error("Invalid career-fit salary or travel thresholds")
+        options.review = True
+        options.location = options.location or "North Carolina"
     profile_path = options.profile.expanduser().resolve() if options.profile else HOME / "profile.json"
     try:
         if options.setup:
