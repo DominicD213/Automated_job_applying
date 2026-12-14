@@ -172,6 +172,19 @@ py main.py --auto-apply --retry-skipped --cover-letters
 
 Use `--retry-queued` to revisit queued jobs after adding answers or testing preparation. Unconfirmed submissions remain protected from automatic retries. Recognized duplicates are blocked, but differently formatted URLs for the same vacancy may evade matching.
 
+### Application fit reports
+
+At the end of every application run, the runner prints a summary and saves a local HTML report. Open the most recent report:
+
+```powershell
+py main.py --report
+explorer "$env:USERPROFILE\.job-applying\reports\latest.html"
+```
+
+The report separates confirmed submissions from already-applied, skipped, prepared, interrupted and uncertain outcomes. It includes job title, employer, location, source, advertised salary when parsed, posting link, skill overlap and requirements to verify. Separate run-specific HTML files are retained in the reports folder.
+
+The fit percentage measures recognized skill groups mentioned in both the job description and your configured resume, not hiring probability. Ratings: 80–100% strong overlap, 55–79% moderate, 30–54% stretch, under 30% low. With too little evidence it shows Not assessed. Missing resume evidence does not establish that you lack a skill. Degree, experience duration and legal eligibility are flagged separately. Earlier jobs recorded before this feature remain in --history; their job descriptions and fit scores cannot be reconstructed automatically.
+
 ## 9. Customized cover letters and approved answers
 
 Use `--cover-letters` with autonomous mode. The local, template-based generator extracts real resume experience and ranks it against the job description. It supports DOCX, PDF and TXT resumes, fills recognized cover letter text fields, and generates DOCX or PDF attachments when compatible. It does not need an AI API key. Review generated drafts before enabling submission.
@@ -227,6 +240,7 @@ Unknown questions and sensitive attestations still need review. Never commit the
 | --review | Require manual final review |
 | --unattended | Legacy non-career mode; not compatible with career-fit or employer-board modes |
 | --history | Show recorded application history |
+| --report | Regenerate latest application fit report without launching Chrome |
 | --review-queue | Show unresolved employer applications |
 
 For the latest supported flags:
