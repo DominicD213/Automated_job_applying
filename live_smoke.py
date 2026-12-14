@@ -93,10 +93,15 @@ def main():
         </main></body></html>""", encoding="utf-8")
         driver.get(buttons.as_uri())
         kind, control = search_apply(driver, waiter, linkedin=True, seconds=3)
+        assert kind == "external"
+        click_apply(driver, control)
+        assert driver.execute_script("return document.body.dataset.clicked") == "external"
+        driver.execute_script("document.querySelector('.jobs-apply-button').remove()")
+        kind, control = search_apply(driver, waiter, linkedin=True, seconds=3)
         assert kind == "Easy Apply"
         click_apply(driver, control)
         assert driver.execute_script("return document.body.dataset.clicked") == "easy"
-        print("LOCAL BROWSER: Easy Apply preferred over standard Apply, including accessible label.")
+        print("LOCAL BROWSER: both Apply routes supported; control reliability determines selection.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":
