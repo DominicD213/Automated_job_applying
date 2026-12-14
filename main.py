@@ -477,10 +477,10 @@ def external_recorded(db, url):
     key = identity(url)
     if not key:
         return False
-    for stored_id, stored_url in db.execute(
-            "SELECT job_id, url FROM jobs WHERE status IN ('submitted', 'reported submitted', 'already applied', 'unconfirmed')"):
+    for stored_id, stored_url, status in db.execute(
+            "SELECT job_id, url, status FROM jobs WHERE status IN ('submitted', 'reported submitted', 'already applied', 'unconfirmed')"):
         if stored_id == key or identity(stored_url) == key:
-            return True
+            return status
     return False
 
 
@@ -489,10 +489,11 @@ def review_employer(driver, db, job_id, options):
     url = driver.current_url
     if not https_url(url) or linkedin_url(url):
         return handoff(driver, db, job_id, "Employer destination could not be verified", options.assist)
-    if external_recorded(db, url):
+    previous_status = external_recorded(db, url)
+    if previous_status:
         print("  Employer posting already recorded; not opening a second application.")
         if job_id != identity(url):
-            record(db, job_id, "already applied", url)
+            record(db, job_id, previous_status, url)
         return "already recorded"
     if not options.assist:
         print("  External applications require review; skipped.")
