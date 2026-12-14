@@ -10,7 +10,7 @@ from urllib.request import Request, urlopen
 from career_filters import Posting, QUERIES, assess
 
 # Verified public boards; additional boards can be supplied on the command line.
-DEFAULT_BOARDS = ("greenhouse:verkada", "lever:palantir")
+DEFAULT_BOARDS = ("greenhouse:axon", "greenhouse:verkada", "lever:palantir", "greenhouse:bandwidth", "greenhouse:pagerduty")
 GH = {"boards.greenhouse.io", "job-boards.greenhouse.io", "boards.eu.greenhouse.io", "job-boards.eu.greenhouse.io"}
 LEVER = {"jobs.lever.co", "jobs.eu.lever.co"}
 ATS = {"jobs.ashbyhq.com": "Ashby", "jobs.smartrecruiters.com": "SmartRecruiters"}
