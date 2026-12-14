@@ -33,14 +33,29 @@ class ApplyDiscoveryTests(unittest.TestCase):
                 ]
         self.assertEqual(discover(Browser(), linkedin=True, expected_job="123"), ("external", 2))
 
-    def test_easy_apply_preferred_over_explicit_external(self):
+    def test_more_reliable_external_control_wins(self):
         class Browser:
             def execute_script(self, *args):
                 return [
                     dict(element=1, labels=["Apply"], explicit=True, href="https://example.com/job", primary=True),
                     dict(element=2, labels=["Easy Apply for Example"], explicit=False, href="", primary=False),
                 ]
+        self.assertEqual(discover(Browser(), linkedin=True), ("external", 1))
+
+    def test_easy_apply_supported_without_preference(self):
+        class Browser:
+            def execute_script(self, *args):
+                return [dict(element=2, labels=["Easy Apply"], explicit=True, href="", primary=True)]
         self.assertEqual(discover(Browser(), linkedin=True), ("Easy Apply", 2))
+
+    def test_equally_ranked_different_routes_are_ambiguous(self):
+        class Browser:
+            def execute_script(self, *args):
+                return [
+                    dict(element=1, labels=["Apply"], explicit=True, href="https://example.com/job", primary=True),
+                    dict(element=2, labels=["Easy Apply"], explicit=True, href="", primary=True),
+                ]
+        self.assertIsNone(discover(Browser(), linkedin=True))
 
     def test_easy_only_excludes_external(self):
         class Browser:
