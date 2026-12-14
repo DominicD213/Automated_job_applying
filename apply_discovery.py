@@ -76,7 +76,7 @@ def discover(driver, linkedin=False, expected_job=None, easy_only=False):
             continue
         if easy_only and kind != "Easy Apply":
             continue
-        score = (100 if row["explicit"] else 0) + (20 if row["primary"] else 0) + (200 if kind == "Easy Apply" else 0)
+        score = (100 if row["explicit"] else 0) + (20 if row["primary"] else 0)
         ranked.append((score, kind, row["element"], href))
     if not ranked:
         return None
