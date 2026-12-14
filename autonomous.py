@@ -10,6 +10,7 @@ from selenium.webdriver.common.by import By
 
 from company_sites import identity, platform, https_url, FILL_SCRIPT
 from cover_letters import is_letter_field, make_letter, save_letter, resume_lines
+from apply_discovery import search_apply, click_apply
 
 SUPPORTED = {"Greenhouse", "Lever", "Ashby"}
 NEXT_LABELS = {"next", "continue", "save and continue", "review application", "review your application"}
@@ -171,7 +172,19 @@ def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None
     try:
         forms = wait(driver, lambda d: form_candidates(d) or False, 10)
     except TimeoutException:
-        return None, "Application form not recognized"
+        # A posting can hide its application behind an alternate Apply control.
+        # Follow only a unique control on the same recognized employer posting.
+        if not eligible_url(driver.current_url, key) or challenge(driver):
+            return None, "Posting changed or verification required"
+        try:
+            _, control = search_apply(driver, wait, seconds=8)
+            href = control.get_attribute("href")
+            if href and not eligible_url(href, key):
+                return None, "Apply link leads outside the verified posting"
+            click_apply(driver, control)
+            forms = wait(driver, lambda d: form_candidates(d) or False, 10)
+        except TimeoutException:
+            return None, "Application form not recognized after Apply search"
     if len(forms) != 1 or not eligible_url(driver.current_url, key) or challenge(driver):
         return None, "Ambiguous form, redirect, or verification"
     form = forms[0]
