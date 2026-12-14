@@ -8,9 +8,9 @@ EXACT = {"apply", "apply now", "apply today", "apply here", "apply for this job"
          "apply to this job", "apply for this position", "apply for this role",
          "apply on company website", "apply on employer website", "start application",
          "start your application", "begin application", "begin your application"}
-EASY = {"easy apply", "linkedin easy apply"}
+EASY = {"easy apply", "linkedin easy apply", "easy apply now", "apply easily"}
 NEGATIVE = re.compile(r"\b(?:save|share|report|already|applied|withdraw|submitted|closed|expired|unavailable|submit|continue|review|filter|settings|preferences|similar|recommended)\b")
-EXPLICIT = ".jobs-apply-button, [data-live-test-job-apply-button], [data-view-name=job-apply-button], a[href*='/jobs/view/externalApply/'], .posting-btn-submit, [data-automation-id=jobPostingApplyButton], [data-automation-id=applyButton]"
+EXPLICIT = ".jobs-apply-button, .jobs-easy-apply-button, [data-view-name=job-easy-apply-button], [data-test-easy-apply-button], [data-live-test-job-apply-button], [data-view-name=job-apply-button], a[href*='/jobs/view/externalApply/'], .posting-btn-submit, [data-automation-id=jobPostingApplyButton], [data-automation-id=applyButton]"
 DETAIL = ".jobs-search__job-details, .jobs-details, .job-details-jobs-unified-top-card, .jobs-unified-top-card, .jobs-description, [data-view-name=job-details], main, [role=main], article"
 CONTROLS = "button, a[href], [role=button], input[type=button], input[type=submit]"
 
@@ -21,7 +21,7 @@ def classify(labels, explicit=False, external_href=False):
     labels = [norm(x) for x in labels if x]
     if any(NEGATIVE.search(x) for x in labels):
         return None
-    if any(x in EASY or x.startswith("easy apply to ") for x in labels):
+    if any(x in EASY or re.match(r"^(?:linkedin )?easy apply (?:to|for|at|on)\b", x) or re.match(r"^apply (?:to|for) .+ (?:using|with|via) (?:linkedin )?easy apply$", x) for x in labels):
         return "Easy Apply"
     if any(x in EXACT or x.startswith(("apply to ", "apply for ", "apply on ")) for x in labels):
         return "external"
@@ -56,7 +56,7 @@ walk(document);
 return out;
 """
 
-def discover(driver, linkedin=False, expected_job=None):
+def discover(driver, linkedin=False, expected_job=None, easy_only=False):
     ranked = []
     for row in driver.execute_script(SCAN, EXPLICIT, DETAIL, CONTROLS):
         href = row["href"]
@@ -74,7 +74,9 @@ def discover(driver, linkedin=False, expected_job=None):
         kind = classify(row["labels"], row["explicit"], external_href)
         if not kind or (not linkedin and kind == "Easy Apply"):
             continue
-        score = (100 if row["explicit"] else 0) + (20 if row["primary"] else 0) + (5 if kind == "Easy Apply" else 0)
+        if easy_only and kind != "Easy Apply":
+            continue
+        score = (100 if row["explicit"] else 0) + (20 if row["primary"] else 0) + (200 if kind == "Easy Apply" else 0)
         ranked.append((score, kind, row["element"], href))
     if not ranked:
         return None
@@ -86,11 +88,11 @@ def discover(driver, linkedin=False, expected_job=None):
         return None
     return top[0][1], top[0][2]
 
-def search_apply(driver, wait, linkedin=False, expected_job=None, check_applied=None, seconds=12):
+def search_apply(driver, wait, linkedin=False, expected_job=None, check_applied=None, seconds=12, easy_only=False):
     def inspect(browser):
         if check_applied and check_applied(browser):
             return "applied", None
-        return discover(browser, linkedin, expected_job) or False
+        return discover(browser, linkedin, expected_job, easy_only=easy_only) or False
     # First inspect without scrolling; scrolling can trigger lazy-loaded controls.
     result = inspect(driver)
     if result:
