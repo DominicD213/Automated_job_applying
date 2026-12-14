@@ -9,6 +9,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 from company_sites import DEFAULT_BOARDS, board_jobs, https_url, fill_current_step
 from autonomous import form_candidates, fill_cover_letter, fields
 from company_sites import Job
+from apply_discovery import search_apply, click_apply, discover
+from selenium.webdriver.common.by import By
 
 
 def main():
@@ -60,6 +62,30 @@ def main():
         assert all(row["value"] for row in rows)
         assert any("Installed networking systems" in row["value"] for row in rows if row["kind"] == "textarea")
         print("LOCAL BROWSER: contact fields, resume, tailored text and PDF attachment verified; no submission.")
+        buttons = folder / "apply.html"
+        buttons.write_text("""<!doctype html><html><body>
+        <main><button disabled>Apply</button><button aria-label="Save job">Save</button>
+        <button aria-label="Start your application" onclick="document.body.dataset.opened='yes'"><span>→</span></button>
+        <section class="jobs-similar-jobs"><button>Apply now</button></section>
+        <form><button type="button">Submit application</button></form>
+        </main></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        waiter = lambda d, check, seconds: WebDriverWait(d, seconds).until(check)
+        kind, control = search_apply(driver, waiter, seconds=3)
+        assert kind == "external"
+        click_apply(driver, control)
+        assert driver.execute_script("return document.body.dataset.opened") == "yes"
+        print("LOCAL BROWSER: alternate Apply accessibility label found and clicked; disabled/recommended controls ignored.")
+        buttons.write_text("""<!doctype html><html><body><main>
+        <button>Save job</button><form><button>Submit application</button></form>
+        <div id="host"></div><script>
+        setTimeout(()=>{const root=document.querySelector('#host').attachShadow({mode:'open'});
+        const b=document.createElement('button'); b.textContent='Apply now'; root.appendChild(b);},500);
+        </script></main></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        kind, control = search_apply(driver, waiter, seconds=3)
+        assert kind == "external" and control.text == "Apply now"
+        print("LOCAL BROWSER: delayed Apply control inside open shadow DOM found.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":
