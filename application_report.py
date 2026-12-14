@@ -84,10 +84,10 @@ def pay_summary(header, description):
     ranges = list(dict.fromkeys(pay_ranges(header, True) + pay_ranges(description)))
     def format_range(kind, lo, hi):
         label = "Base" if kind == "base" else "Total/OTE"
-        if lo is None: value = f"up to \${hi:,}"
-        elif hi is None: value = f"from \${lo:,}"
-        elif lo == hi: value = f"\${lo:,}"
-        else: value = f"\${lo:,}–\${hi:,}"
+        if lo is None: value = f"up to ${hi:,}"
+        elif hi is None: value = f"from ${lo:,}"
+        elif lo == hi: value = f"${lo:,}"
+        else: value = f"${lo:,}–${hi:,}"
         return f"{label}: {value}"
     return "; ".join(format_range(*row) for row in ranges[:6]) or "Not disclosed / not parsed"
 
