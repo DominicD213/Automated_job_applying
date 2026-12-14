@@ -1,0 +1,50 @@
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from autonomous import eligible_url, normalize, load_answers, unresolved, ensure_queue, enqueue, clear_queue
+
+class AutonomousTests(unittest.TestCase):
+    def row(self, **changes):
+        row = dict(label="Email address", name="email", kind="email", required=True,
+                   value="person@example.test", checked=False, readonly=False, invalid=False)
+        row.update(changes)
+        return row
+    def test_exact_normalization(self):
+        self.assertEqual(normalize("Are you authorized to work? *"), "are you authorized to work")
+    def test_answers(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "answers.json"
+            self.assertEqual(load_answers(p), {})
+            p.write_text(json.dumps({"Years of experience?": "3"}))
+            self.assertEqual(load_answers(p), {"years of experience": "3"})
+            p.write_text(json.dumps({"Years?": 3}))
+            with self.assertRaises(ValueError):
+                load_answers(p)
+    def test_identity(self):
+        self.assertTrue(eligible_url("https://job-boards.greenhouse.io/example/jobs/123", "greenhouse:123"))
+        self.assertFalse(eligible_url("https://job-boards.greenhouse.io/example/jobs/124", "greenhouse:123"))
+        self.assertFalse(eligible_url("https://example.com/jobs/123", "greenhouse:123"))
+    def test_known_fields(self):
+        self.assertEqual(unresolved([self.row()]), [])
+    def test_unknown_required(self):
+        self.assertEqual(unresolved([self.row(value="")]), ["Email address"])
+    def test_optional(self):
+        self.assertEqual(unresolved([self.row(label="Website (optional)", value="", required=False)]), [])
+    def test_invalid(self):
+        self.assertTrue(unresolved([self.row(invalid=True)]))
+    def test_custom_widget(self):
+        self.assertTrue(unresolved([self.row(kind="combobox", value="")]))
+    def test_consent(self):
+        self.assertTrue(unresolved([self.row(label="Privacy agreement", kind="checkbox", checked=True)]))
+    def test_queue(self):
+        with sqlite3.connect(":memory:") as db:
+            ensure_queue(db)
+            enqueue(db, "id", "https://example.com/job", "first")
+            enqueue(db, "id", "https://example.com/job", "updated")
+            self.assertEqual(db.execute("SELECT reason FROM employer_review").fetchall(), [("updated",)])
+            clear_queue(db, "id")
+            self.assertEqual(db.execute("SELECT reason FROM employer_review").fetchall(), [])
+if __name__ == "__main__":
+    unittest.main()
