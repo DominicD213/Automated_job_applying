@@ -1,0 +1,175 @@
+"""Bounded, profile-driven employer automation. No guessed answers or CAPTCHA bypass."""
+import json
+import re
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from selenium.common.exceptions import TimeoutException, WebDriverException
+from selenium.webdriver.common.by import By
+
+from company_sites import identity, platform, https_url, fill_current_step
+
+SUPPORTED = {"Greenhouse", "Lever", "Ashby"}
+NEXT_LABELS = {"next", "continue", "save and continue", "review application", "review your application"}
+SUBMIT_LABELS = {"submit application", "submit your application", "submit", "send application"}
+
+def normalize(text):
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+def load_answers(path):
+    if not path.exists():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not normalize(k) or not v.strip() for k, v in raw.items()):
+        raise ValueError("Saved answers must be a JSON object of exact question labels and text answers")
+    result = {}
+    for k, v in raw.items():
+        key = normalize(k)
+        if key in result and result[key] != v:
+            raise ValueError("Conflicting saved answers for " + key)
+        result[key] = v.strip()
+    return result
+
+def question_label(field):
+    return field.parent.execute_script("""
+        const e=arguments[0];
+        return (Array.from(e.labels || []).map(x=>x.innerText).join(' ') ||
+            e.getAttribute('aria-label') ||
+            (e.getAttribute('aria-labelledby')||'').split(/\\s+/).map(id=>document.getElementById(id)?.innerText||'').join(' ') ||
+            '').trim();
+    """, field)
+
+def eligible_url(url, expected):
+    return https_url(url) and platform(url) in SUPPORTED and identity(url) == expected
+
+# The browser returns structural metadata only. Page text is never executed as instructions.
+SCAN = """
+const root = arguments[0];
+const label = e => (Array.from(e.labels||[]).map(x=>x.innerText).join(' ') ||
+    e.getAttribute('aria-label') ||
+    (e.getAttribute('aria-labelledby')||'').split(/\\s+/).map(id=>document.getElementById(id)?.innerText||'').join(' ') ||
+    '').trim();
+const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+return Array.from(root.querySelectorAll('input,textarea,select,[role=combobox],[role=checkbox],[role=radio]')).filter(e=>
+  !e.disabled && (visible(e)||e.type==='file') && !['hidden','submit','button','reset','image'].includes(e.type)
+).map(e=>({element:e,label:label(e),kind:(e.tagName==='SELECT'?'select':e.tagName==='TEXTAREA'?'textarea':e.getAttribute('role')||e.type||'unknown'),
+  required:!!e.required || e.getAttribute('aria-required')==='true', value:e.value||'', checked:!!e.checked,
+  readonly:!!e.readOnly, name:e.name||'', invalid:e.getAttribute('aria-invalid')==='true'||(e.willValidate&&!e.validity.valid)}));
+"""
+
+def form_candidates(driver):
+    # Restrict autonomous mode to an identifiable actual application form.
+    forms = driver.find_elements(By.CSS_SELECTOR, "form")
+    return [f for f in forms if f.is_displayed() and f.find_elements(By.CSS_SELECTOR, "input[type=file]") and
+            f.find_elements(By.CSS_SELECTOR, "input[type=email], input[autocomplete=email], input[name=email], input#email")]
+
+def challenge(driver):
+    return any(e.is_displayed() for e in driver.find_elements(By.CSS_SELECTOR,
+        "iframe[title*='captcha' i], iframe[title*='challenge' i], input[type=password], [data-sitekey]"))
+
+def fields(driver, form):
+    return driver.execute_script(SCAN, form)
+
+def sensitive(label):
+    # Never automate consent, legal attestations, signatures or demographic disclosures.
+    return bool(re.search(r"\b(?:consent|certify|certification|attest|attestation|agree|agreement|signature|privacy|terms|acknowledge|acknowledgment|gender|race|ethnicity|disability|veteran|sex|sexual|religion|birth|social security|ssn|passport)\b", normalize(label)))
+
+def fill_answers(driver, form, answers):
+    from selenium.webdriver.support.ui import Select
+    used = 0
+    for row in fields(driver, form):
+        key = normalize(row["label"])
+        if not key or sensitive(key) or key not in answers or row["readonly"] or row["value"]:
+            continue
+        answer = answers[key]
+        el, kind = row["element"], row["kind"]
+        if kind in {"text", "textarea", "email", "tel", "url", "number"}:
+            el.send_keys(answer)
+            used += 1
+        elif kind == "select":
+            select = Select(el)
+            matches = [o for o in select.options if normalize(o.text) == normalize(answer) and o.is_enabled()]
+            if len(matches) == 1:
+                select.select_by_visible_text(matches[0].text)
+                used += 1
+    return used
+
+def unresolved(rows):
+    """Conservative gate: unresolved visible fields, even optional, need review unless clearly optional."""
+    issues = []
+    for row in rows:
+        label = row["label"] or row["name"] or "unlabeled field"
+        kind = row["kind"]
+        if row["readonly"]:
+            continue
+        if kind in {"checkbox", "radio", "combobox"}:
+            # Native groups and custom widgets are not assumed to be complete.
+            issues.append(label)
+            continue
+        if row["invalid"] or (not row["value"] and (row["required"] or not row["label"] or not re.search(r"\boptional\b", row["label"], re.I))):
+            issues.append(label)
+    return list(dict.fromkeys(issues))
+
+def button(driver, form, labels):
+    found = []
+    for e in form.find_elements(By.CSS_SELECTOR, "button, input[type=submit], [role=button]"):
+        if not e.is_displayed() or not e.is_enabled() or e.get_attribute("aria-disabled") == "true":
+            continue
+        names = [e.text, e.get_attribute("value"), e.get_attribute("aria-label")]
+        if any(" ".join((n or "").lower().split()) in labels for n in names):
+            found.append(e)
+    return found[0] if len(found) == 1 else None
+
+def prepare(driver, url, profile, answers, wait):
+    """Returns (form, reason). No submission, no account creation, no guessed questions."""
+    key = identity(url)
+    if not eligible_url(url, key) or not eligible_url(driver.current_url, key):
+        return None, "Unsupported or redirected employer; manual review"
+    if challenge(driver):
+        return None, "Login or verification required"
+    # Known provider paths are navigated only on the same posting identity.
+    current = driver.current_url
+    p = urlsplit(current)
+    if platform(current) == "Lever" and not p.path.rstrip("/").endswith("/apply"):
+        target = current.split("?",1)[0].split("#",1)[0].rstrip("/") + "/apply"
+        if eligible_url(target, key):
+            driver.get(target)
+    elif platform(current) == "Ashby" and not p.path.rstrip("/").endswith("/application"):
+        target = current.split("?",1)[0].split("#",1)[0].rstrip("/") + "/application"
+        if eligible_url(target, key):
+            driver.get(target)
+    try:
+        forms = wait(driver, lambda d: form_candidates(d) or False, 10)
+    except TimeoutException:
+        return None, "Application form not recognized"
+    if len(forms) != 1 or not eligible_url(driver.current_url, key) or challenge(driver):
+        return None, "Ambiguous form, redirect, or verification"
+    form = forms[0]
+    # Reuse the existing conservative contact field mapper, only after recognizing a form.
+    fill_current_step(driver, profile)
+    fill_answers(driver, form, answers)
+    if not eligible_url(driver.current_url, key) or challenge(driver):
+        return None, "Page changed or verification required"
+    issues = unresolved(fields(driver, form))
+    if issues:
+        return None, "Needs review: " + "; ".join(issues[:12])
+    if not button(driver, form, SUBMIT_LABELS):
+        return None, "No unique recognized final submit button"
+    return form, ""
+
+def ensure_queue(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS employer_review (
+        job_id TEXT PRIMARY KEY, url TEXT NOT NULL, reason TEXT NOT NULL,
+        updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    db.commit()
+
+def enqueue(db, key, url, reason):
+    with db:
+        db.execute("""INSERT INTO employer_review(job_id,url,reason) VALUES(?,?,?)
+            ON CONFLICT(job_id) DO UPDATE SET url=excluded.url,reason=excluded.reason,updated=CURRENT_TIMESTAMP""",
+            (key,url,reason))
+
+def clear_queue(db, key):
+    with db:
+        db.execute("DELETE FROM employer_review WHERE job_id=?", (key,))
