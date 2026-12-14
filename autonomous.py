@@ -108,9 +108,13 @@ def fill_cover_letter(driver, form, job, profile, directory):
         if row["kind"] == "file":
             # Upload DOCX only when accepted or no accept restriction is declared.
             accept = (row["element"].get_attribute("accept") or "").lower()
-            if accept and not any(x in accept for x in (".docx", "wordprocessingml", "*/*")):
+            if not accept or any(x in accept for x in (".docx", "wordprocessingml", "*/*")):
+                extension = "docx"
+            elif ".pdf" in accept or "application/pdf" in accept:
+                extension = "pdf"
+            else:
                 continue
-            path = save_letter(directory, job, text, "docx")
+            path = save_letter(directory, job, text, extension)
             row["element"].send_keys(str(path))
             saved.append(path)
         else:
