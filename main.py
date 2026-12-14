@@ -1,4 +1,4 @@
-"""Find LinkedIn jobs and apply through Easy Apply, Greenhouse, or Lever.
+"""Find LinkedIn and direct career-board jobs; review employer applications.
 
 Run python main.py --setup once to configure autofill, or --help for options.
 Requires Python 3.10+, Chrome, and Selenium 4.
@@ -11,6 +11,7 @@ import sqlite3
 import sys
 from collections import Counter
 from career_filters import QUERIES, assess, posting_details
+from company_sites import DEFAULT_BOARDS, https_url, identity, platform, parse_board, ranked_jobs, fill_current_step
 from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -472,6 +473,122 @@ def complete_form(driver, db, job_id, site, form, options):
     return handoff(driver, db, job_id, "Review the remaining application steps", options.assist)
 
 
+def external_recorded(db, url):
+    key = identity(url)
+    if not key:
+        return False
+    for stored_id, stored_url in db.execute(
+            "SELECT job_id, url FROM jobs WHERE status IN ('submitted', 'reported submitted', 'already applied', 'unconfirmed')"):
+        if stored_id == key or identity(stored_url) == key:
+            return True
+    return False
+
+
+def review_employer(driver, db, job_id, options):
+    """Keep an employer application in the browser until the user reports its outcome."""
+    url = driver.current_url
+    if not https_url(url) or linkedin_url(url):
+        return handoff(driver, db, job_id, "Employer destination could not be verified", options.assist)
+    if external_recorded(db, url):
+        print("  Employer posting already recorded; not opening a second application.")
+        if job_id != identity(url):
+            record(db, job_id, "already applied", url)
+        return "already recorded"
+    if not options.assist:
+        print("  External applications require review; skipped.")
+        return "skipped"
+    key = identity(url)
+    print(f"  {platform(url)}: {url}", flush=True)
+    print("  Verify the employer and job. Only select autofill on a genuine application page.")
+    # Reserve the canonical employer key before any possible manual submission.
+    if not reserve(db, key, url):
+        return "already recorded"
+    if job_id != key and not reserve(db, job_id, url):
+        record(db, key, "skipped", url)
+        return "already recorded"
+    status = "unconfirmed"
+    while True:
+        driver.switch_to.default_content()
+        current = driver.current_url
+        print(f"  Current page: {current}")
+        answer = input("  [f] Autofill this step, [a] Submitted and confirmed, [s] Skip without submitting, [Enter] Unsure: ").strip().lower()
+        if answer == "f":
+            if not https_url(current) or linkedin_url(current) or not options.profile_data:
+                print("  Cannot autofill this page; finish manually.")
+                continue
+            if driver.current_url != current:
+                print("  The page changed; verify the new page before autofill.")
+                continue
+            try:
+                # On known Greenhouse/Lever sites, first try the original exact
+                # provider adapter. Never automatically click a final Submit.
+                site = provider(current)
+                if site and posting_id(current, site):
+                    try:
+                        actual_site, form = employer_form(driver)
+                        if form and actual_site == site:
+                            origin = driver.execute_script("return location.href")
+                            if provider(origin) == site and posting_id(origin, site) == posting_id(current, site):
+                                fill_form(form, site, options.profile_data)
+                    except TimeoutException:
+                        print("  Exact form not found; use the visible application step.")
+                driver.switch_to.default_content()
+                if driver.current_url != current:
+                    print("  Application opened. Verify its URL and select autofill again if needed.")
+                    continue
+                if verification(driver):
+                    print("  Complete verification yourself before autofill.")
+                    continue
+                count = fill_current_step(driver, options.profile_data)
+                print(f"  Filled {count} additional recognized field(s). Complete remaining questions yourself.")
+            except WebDriverException as exc:
+                print(f"  Autofill stopped ({type(exc).__name__}); complete this step manually.")
+            print("  Navigate to the next step in Chrome, then select autofill again if needed.")
+            continue
+        status = {"a": "reported submitted", "s": "skipped"}.get(answer, "unconfirmed")
+        break
+    record(db, key, status, url)
+    if job_id != key:
+        record(db, job_id, status, url)
+    return status
+
+
+def run_company_sites(driver, db, options):
+    counts = Counter()
+    direct = list(options.apply_url)
+    if options.urls_file:
+        direct += [line.strip() for line in options.urls_file.read_text(encoding="utf-8-sig").splitlines()
+                   if line.strip() and not line.lstrip().startswith("#")]
+    jobs = ranked_jobs(options.board or DEFAULT_BOARDS, options) if options.company_sites or options.company_only else []
+    for score, job, notes in jobs[:options.company_limit]:
+        print(f"  Fit {score}: {job.title} | {job.company} | {job.location} | " + "; ".join(notes))
+        direct.append(job.url)
+    seen = set()
+    # A stable blank tab stays open while per-job tabs are closed.
+    driver.get("about:blank")
+    for url in direct:
+        key = identity(url)
+        if not key or linkedin_url(url):
+            print(f"  Skipping invalid employer URL: {url}")
+            counts["invalid URL"] += 1
+            continue
+        if key in seen or external_recorded(db, url):
+            counts["previously recorded"] += 1
+            continue
+        seen.add(key)
+        print(f"Employer job: {url}", flush=True)
+        with job_tab(driver):
+            try:
+                driver.get(url)
+                status = review_employer(driver, db, key, options)
+            except WebDriverException as exc:
+                print(f"  Browser error ({type(exc).__name__}); job not confirmed.")
+                row = db.execute("SELECT status FROM jobs WHERE job_id=?", (key,)).fetchone()
+                status = row[0] if row else "skipped"
+        counts[status] += 1
+    print("Employer results:", ", ".join(f"{n} {status}" for status, n in counts.items()) or "no matching jobs")
+
+
 def apply_job(driver, db, job_id, options):
     url = f"{LINKEDIN}/jobs/view/{job_id}/"
     driver.get(url)
@@ -506,12 +623,9 @@ def apply_job(driver, db, job_id, options):
     else:
         try:
             wait(driver, lambda b: external_destination(b, before, old_url), 12)
-            site, form = employer_form(driver)
         except TimeoutException:
-            driver.switch_to.default_content()
-            site, form = None, None
-        if not form:
-            return handoff(driver, db, job_id, "Employer application needs your input", options.assist)
+            return handoff(driver, db, job_id, "Open the employer application manually", options.assist)
+        return review_employer(driver, db, job_id, options)
     print(f"  {site}")
     return complete_form(driver, db, job_id, site, form, options)
 
@@ -583,13 +697,32 @@ def main():
     parser.add_argument("--target-comp", type=int, default=200000, help="Target annual total compensation or OTE (default: 200000)")
     parser.add_argument("--max-travel", type=int, default=75, help="Maximum stated travel percentage (default: 75)")
     parser.add_argument("--no-remote", action="store_true", help="Omit the extra US remote search in career-fit mode")
+    parser.add_argument("--company-sites", action="store_true", help="Also discover jobs directly on configured company boards")
+    parser.add_argument("--company-only", action="store_true", help="Search company boards without LinkedIn")
+    parser.add_argument("--board", action="append", default=[], help="Override default boards with greenhouse:slug, lever:slug, or ashby:slug (repeatable)")
+    parser.add_argument("--apply-url", action="append", default=[], help="Open an exact employer job/application URL (repeatable)")
+    parser.add_argument("--urls-file", type=Path, help="Text file of employer job URLs, one per line")
+    parser.add_argument("--company-limit", type=int, default=30, help="Maximum ranked board jobs to review per run (default 30)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
     mode.add_argument("--unattended", action="store_true", help="Skip forms that need manual input")
     options = parser.parse_args()
     if options.pages < 1:
         parser.error("--pages must be at least 1")
-    if options.career_fit:
+    if options.board:
+        if not options.company_only:
+            options.company_sites = True
+        try:
+            for board in options.board:
+                parse_board(board)
+        except ValueError as exc:
+            parser.error(str(exc))
+    employer_mode = options.company_sites or options.company_only or options.apply_url or options.urls_file
+    if employer_mode and options.unattended:
+        parser.error("Company-site applications require manual review")
+    if options.company_limit < 1:
+        parser.error("--company-limit must be at least 1")
+    if options.career_fit or employer_mode:
         if options.unattended:
             parser.error("--career-fit requires manual review; do not combine with --unattended")
         if not (0 < options.min_base <= options.preferred_base and options.target_comp > 0 and 0 <= options.max_travel <= 100):
@@ -615,7 +748,10 @@ def main():
             chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
             with webdriver.Chrome(options=chrome) as driver:
                 driver.set_page_load_timeout(45)
-                run(driver, db, options)
+                if employer_mode:
+                    run_company_sites(driver, db, options)
+                if not options.company_only and (options.company_sites or not (options.apply_url or options.urls_file)):
+                    run(driver, db, options)
     except KeyboardInterrupt:
         print("\nStopped.")
     except (OSError, ValueError, sqlite3.Error, WebDriverException, EOFError, RuntimeError) as exc:
