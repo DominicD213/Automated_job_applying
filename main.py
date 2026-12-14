@@ -12,6 +12,7 @@ import sys
 import time
 from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved
 from collections import Counter
+from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
 from cover_letters import resume_lines, make_letter, save_letter
 from company_sites import Job
@@ -617,6 +618,7 @@ def run_autonomous(driver, db, options):
         if attempted >= options.auto_limit:
             break
         attempted += 1
+        options.reporter.start(key, job.url, platform(job.url), job.title, job.company, job.location, job.description)
         print(f"Employer job {attempted}: {job.title} | {job.company} | {job.location} | fit {score}", flush=True)
         try:
             with job_tab(driver):
@@ -642,21 +644,29 @@ def run_autonomous(driver, db, options):
                         reason = "Could not prepare application: " + type(exc).__name__
                         break
                 if not form:
-                    counts[incomplete(db, key, job.url, reason or "Form not recognized", options)] += 1
+                    outcome = incomplete(db, key, job.url, reason or "Form not recognized", options)
+                    options.reporter.finish(key, outcome, reason or "Form not recognized")
+                    counts[outcome] += 1
                     continue
                 if not options.submit_approved:
                     enqueue(db, key, job.url, "Prepared successfully; submission not enabled")
+                    options.reporter.finish(key, "prepared", "Submission not enabled")
                     counts["prepared"] += 1
                     continue
                 # Recheck the identity and form immediately before the final click.
                 if not eligible_url(driver.current_url, key) or challenge(driver) or unresolved(autonomous_fields(driver, form)):
-                    counts[incomplete(db, key, job.url, "Final safety check failed", options)] += 1
+                    outcome = incomplete(db, key, job.url, "Final safety check failed", options)
+                    options.reporter.finish(key, outcome, "Final safety check failed")
+                    counts[outcome] += 1
                     continue
                 final = autonomous_button(driver, form, SUBMIT_LABELS)
                 if not final:
-                    counts[incomplete(db, key, job.url, "Final submit control changed", options)] += 1
+                    outcome = incomplete(db, key, job.url, "Final submit control changed", options)
+                    options.reporter.finish(key, outcome, "Final submit control changed")
+                    counts[outcome] += 1
                     continue
                 if external_recorded(db, job.url) or not reserve(db, key, job.url):
+                    options.reporter.finish(key, "previously recorded")
                     counts["previously recorded"] += 1
                     continue
                 # Reserve before clicking; a crash or missing receipt must never cause a retry.
@@ -665,14 +675,19 @@ def run_autonomous(driver, db, options):
                     wait(driver, receipt, 15)
                 except (TimeoutException, WebDriverException):
                     enqueue(db, key, job.url, "Submission unconfirmed; verify with employer before retrying")
+                    options.reporter.finish(key, "unconfirmed", "No confirmed employer receipt")
                     counts["unconfirmed"] += 1
                     continue
                 record(db, key, "submitted", job.url)
                 clear_queue(db, key)
+                options.reporter.finish(key, "submitted")
                 counts["submitted"] += 1
                 print("  Submission receipt detected.", flush=True)
         except WebDriverException as exc:
-            counts[incomplete(db, key, job.url, "Browser error: " + type(exc).__name__, options)] += 1
+            reason = "Browser error: " + type(exc).__name__
+            outcome = incomplete(db, key, job.url, reason, options)
+            options.reporter.finish(key, outcome, reason)
+            counts[outcome] += 1
             if not browser_alive(driver):
                 print("  Browser session ended. History is saved; restart the command to resume.", flush=True)
                 break
@@ -691,6 +706,7 @@ def run_company_sites(driver, db, options):
         direct += [line.strip() for line in options.urls_file.read_text(encoding="utf-8-sig").splitlines()
                    if line.strip() and not line.lstrip().startswith("#")]
     jobs = ranked_jobs(options.board or DEFAULT_BOARDS, options) if options.company_sites or options.company_only else []
+    metadata = {identity(job.url): job for score, job, notes in jobs[:options.company_limit]}
     for score, job, notes in jobs[:options.company_limit]:
         print(f"  Fit {score}: {job.title} | {job.company} | {job.location} | " + "; ".join(notes))
         direct.append(job.url)
@@ -707,24 +723,62 @@ def run_company_sites(driver, db, options):
             counts["previously recorded"] += 1
             continue
         seen.add(key)
+        job = metadata.get(key)
+        options.reporter.start(key, url, platform(url), job.title if job else "", job.company if job else "", job.location if job else "", job.description if job else "")
         print(f"Employer job: {url}", flush=True)
         with job_tab(driver):
             try:
                 driver.get(url)
+                if job is None:
+                    details = public_posting_details(driver)
+                    options.reporter.details(key, **details)
                 status = review_employer(driver, db, key, options)
             except WebDriverException as exc:
                 print(f"  Browser error ({type(exc).__name__}); job not confirmed.")
                 row = db.execute("SELECT status FROM jobs WHERE job_id=?", (key,)).fetchone()
                 status = row[0] if row else "skipped"
+        options.reporter.finish(key, status)
         counts[status] += 1
     print("Employer results:", ", ".join(f"{n} {status}" for status, n in counts.items()) or "no matching jobs")
+
+
+def public_posting_details(driver):
+    # Use specific page headings and structured job metadata; never scrape form answers.
+    return driver.execute_script("""
+    const first = selectors => {
+      for (const s of selectors) {
+        const e=document.querySelector(s);
+        if(e && e.innerText.trim()) return e.innerText.trim();
+      }
+      return '';
+    };
+    let data={};
+    for(const el of document.querySelectorAll('script[type="application/ld+json"]')){
+      try{
+        const raw=JSON.parse(el.textContent);
+        const list=Array.isArray(raw)?raw:(raw['@graph']||[raw]);
+        const job=list.find(x=>x['@type']==='JobPosting');
+        if(job){data=job;break;}
+      }catch{}
+    }
+    const title=typeof data.title==='string'?data.title:first(['h1']);
+    const company=data.hiringOrganization?.name || first(['.job-details-jobs-unified-top-card__company-name','.jobs-unified-top-card__company-name','.company-name']);
+    const description=first(['#job-details','.jobs-description__content','.jobs-description-content__text','#content','.posting-page .section-wrapper','.job-description','[data-automation-id=jobPostingDescription]']);
+    const location=first(['.job-details-jobs-unified-top-card__tertiary-description-container','.jobs-unified-top-card__bullet','.location','[data-automation-id=locations]']);
+    return {title, company:typeof company==='string'?company:'',description,location};
+    """)
 
 
 def apply_job(driver, db, job_id, options):
     url = f"{LINKEDIN}/jobs/view/{job_id}/"
     driver.get(url)
+    posting = posting_details(driver, wait)
+    details = public_posting_details(driver)
+    details["description"] = posting.description or details["description"]
+    details["company"] = posting.company or details["company"]
+    options.reporter.details(job_id, header=posting.header, **details)
     if options.career_fit:
-        decision = assess(posting_details(driver, wait), options)
+        decision = assess(posting, options)
         if decision.rejected:
             print("  Filtered: " + "; ".join(decision.rejected))
             return "filtered"
@@ -769,7 +823,9 @@ def apply_job(driver, db, job_id, options):
             wait(driver, lambda b: external_destination(b, before, old_url), 12)
         except TimeoutException:
             return handoff(driver, db, job_id, "Open the employer application manually", options.assist)
+        options.reporter.details(job_id, source="External / " + platform(driver.current_url))
         return review_employer(driver, db, job_id, options)
+    options.reporter.details(job_id, source=site)
     print(f"  {site}")
     return complete_form(driver, db, job_id, site, form, options)
 
@@ -813,6 +869,7 @@ def run(driver, db, options):
                             print(f"  Could not inspect {job_id}; retaining for review.", flush=True)
                     candidates.append((score, job_id))
                 for _, job_id in sorted(candidates, key=lambda item: -item[0]):
+                    options.reporter.start(job_id, f"{LINKEDIN}/jobs/view/{job_id}/", "LinkedIn")
                     print(f"LinkedIn job {job_id}", flush=True)
                     with job_tab(driver):
                         try:
@@ -821,6 +878,7 @@ def run(driver, db, options):
                             print(f"  Browser error ({type(exc).__name__}): {exc.msg.splitlines()[0]}")
                             stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
                             status = stored[0] if stored else "skipped"
+                    options.reporter.finish(job_id, status)
                     print(f"  {status}", flush=True)
                     counts[status] += 1
     finally:
@@ -835,6 +893,7 @@ def main():
     parser.add_argument("--profile", type=Path, help="Applicant JSON (default: ~/.job-applying/profile.json)")
     parser.add_argument("--setup", action="store_true", help="Create or update your local applicant profile")
     parser.add_argument("--history", action="store_true", help="List previously recorded applications and links")
+    parser.add_argument("--report", action="store_true", help="Regenerate the latest local application summary without opening Chrome")
     parser.add_argument("--easy-apply-only", action="store_true", help="Request LinkedIn Easy Apply listings and skip jobs without a confirmed Easy Apply button")
     parser.add_argument("--career-fit", action="store_true", help="Search high-paying customer-facing engineering jobs; always review before submission")
     parser.add_argument("--min-base", type=int, default=110000, help="Minimum annual base salary for career-fit (default: 110000)")
@@ -910,6 +969,9 @@ def main():
         HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(sqlite3.connect(HOME / "history.sqlite3")) as db:
             history(db)
+            if options.report:
+                render_report(db, HOME / "reports")
+                return
             if options.review_queue:
                 ensure_queue(db)
                 for job_id, url, reason in db.execute("SELECT job_id,url,reason FROM employer_review ORDER BY updated DESC"):
@@ -925,15 +987,20 @@ def main():
             chrome = webdriver.ChromeOptions()
             chrome.page_load_strategy = "eager"
             chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
-            with webdriver.Chrome(options=chrome) as driver:
-                driver.set_page_load_timeout(45)
-                if options.auto_apply:
-                    run_autonomous(driver, db, options)
-                    return
-                if employer_mode:
-                    run_company_sites(driver, db, options)
-                if not options.company_only and (options.company_sites or not (options.apply_url or options.urls_file)):
-                    run(driver, db, options)
+            options.reporter = RunReport(db, options.profile_data)
+            try:
+                with webdriver.Chrome(options=chrome) as driver:
+                    driver.set_page_load_timeout(45)
+                    if options.auto_apply:
+                        run_autonomous(driver, db, options)
+                        return
+                    if employer_mode:
+                        run_company_sites(driver, db, options)
+                    if not options.company_only and (options.company_sites or not (options.apply_url or options.urls_file)):
+                        run(driver, db, options)
+            finally:
+                options.reporter.close()
+                render_report(db, HOME / "reports", options.reporter.id)
     except KeyboardInterrupt:
         print("\nStopped.")
     except (OSError, ValueError, sqlite3.Error, WebDriverException, EOFError, RuntimeError) as exc:
