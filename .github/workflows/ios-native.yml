@@ -22,3 +22,17 @@ jobs:
       - name: Build for iOS Simulator
         working-directory: ios
         run: xcodebuild -project JobRunner.xcodeproj -scheme JobRunner -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      - name: Build unsigned iPhone application
+        working-directory: ios
+        run: |
+          xcodebuild -project JobRunner.xcodeproj -scheme JobRunner -configuration Release -destination 'generic/platform=iOS' -derivedDataPath "$RUNNER_TEMP/jobrunner-device" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p "$RUNNER_TEMP/jobrunner-package/Payload"
+          ditto "$RUNNER_TEMP/jobrunner-device/Build/Products/Release-iphoneos/JobRunner.app" "$RUNNER_TEMP/jobrunner-package/Payload/JobRunner.app"
+          cd "$RUNNER_TEMP/jobrunner-package"
+          /usr/bin/zip -qry "$RUNNER_TEMP/JobRunner-unsigned.ipa" Payload
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: JobRunner-unsigned-IPA
+          path: ${{ runner.temp }}/JobRunner-unsigned.ipa
+          if-no-files-found: error
