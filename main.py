@@ -12,6 +12,8 @@ import sys
 import time
 from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved
 from collections import Counter
+from cover_letters import resume_lines, make_letter, save_letter
+from company_sites import Job
 from career_filters import QUERIES, assess, posting_details
 from company_sites import DEFAULT_BOARDS, https_url, identity, platform, parse_board, ranked_jobs, fill_current_step
 from contextlib import closing, contextmanager
@@ -20,7 +22,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from selenium import webdriver
 from selenium.common.exceptions import (
-    NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException,
+    NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException, InvalidSessionIdException,
 )
 from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webelement import WebElement
@@ -156,7 +158,7 @@ def reserve(db, job_id, url):
     with db:
         cursor = db.execute("""INSERT INTO jobs(job_id,status,url) VALUES (?, 'unconfirmed', ?)
             ON CONFLICT(job_id) DO UPDATE SET status='unconfirmed', url=excluded.url,
-            updated=CURRENT_TIMESTAMP WHERE jobs.status='skipped'""", (job_id, url))
+            updated=CURRENT_TIMESTAMP WHERE jobs.status IN ('skipped', 'skipped incomplete')""", (job_id, url))
         return cursor.rowcount == 1
 
 
@@ -564,6 +566,29 @@ def review_employer(driver, db, job_id, options):
     return status
 
 
+def incomplete(db, key, url, reason, options):
+    # Preserve a possible submission. Skipping must never overwrite it.
+    row = db.execute("SELECT status FROM jobs WHERE job_id=?", (key,)).fetchone()
+    if row and row[0] in LOCKED:
+        enqueue(db, key, url, "Check recorded application: " + reason)
+        return row[0]
+    if options.skip_incomplete:
+        record(db, key, "skipped incomplete", url)
+        clear_queue(db, key)
+        print("  Skipped: " + reason, flush=True)
+        return "skipped incomplete"
+    enqueue(db, key, url, reason)
+    print("  Queued: " + reason, flush=True)
+    return "needs review"
+
+
+def browser_alive(driver):
+    try:
+        return bool(driver.window_handles)
+    except WebDriverException:
+        return False
+
+
 def run_autonomous(driver, db, options):
     """Batch discovery, preparation and optional submission on supported employer sites."""
     ensure_queue(db)
@@ -580,6 +605,9 @@ def run_autonomous(driver, db, options):
         if not key or external_recorded(db, job.url):
             counts["previously recorded"] += 1
             continue
+        if not options.retry_skipped and db.execute("SELECT 1 FROM jobs WHERE job_id=? AND status='skipped incomplete'", (key,)).fetchone():
+            counts["previously skipped"] += 1
+            continue
         if not options.retry_queued and db.execute("SELECT 1 FROM employer_review WHERE job_id=?", (key,)).fetchone():
             counts["already queued"] += 1
             continue
@@ -589,23 +617,37 @@ def run_autonomous(driver, db, options):
         print(f"Employer job {attempted}: {job.title} | {job.company} | {job.location} | fit {score}", flush=True)
         try:
             with job_tab(driver):
-                driver.get(job.url)
-                form, reason = prepare(driver, job.url, options.profile_data, answers, wait)
-                if not form or not options.submit_approved:
-                    reason = reason or "Prepared successfully; submission not enabled"
-                    enqueue(db, key, job.url, reason)
-                    print("  Queued: " + reason, flush=True)
-                    counts["needs review"] += 1
+                form = None
+                reason = ""
+                for attempt in range(options.retries + 1):
+                    try:
+                        driver.get(job.url)
+                        form, reason = prepare(driver, job.url, options.profile_data, answers, wait,
+                                               job=job, letter_directory=HOME / "cover_letters" if options.cover_letters else None)
+                        break
+                    except (TimeoutException, StaleElementReferenceException, NoSuchWindowException) as exc:
+                        reason = "Pre-submission browser error: " + type(exc).__name__
+                        if not browser_alive(driver) or attempt == options.retries:
+                            break
+                        print(f"  Retrying preparation ({attempt + 1}/{options.retries})", flush=True)
+                        time.sleep(min(2 ** attempt, 5))
+                    except (OSError, ValueError, ImportError) as exc:
+                        reason = "Could not prepare application: " + type(exc).__name__
+                        break
+                if not form:
+                    counts[incomplete(db, key, job.url, reason or "Form not recognized", options)] += 1
+                    continue
+                if not options.submit_approved:
+                    enqueue(db, key, job.url, "Prepared successfully; submission not enabled")
+                    counts["prepared"] += 1
                     continue
                 # Recheck the identity and form immediately before the final click.
                 if not eligible_url(driver.current_url, key) or challenge(driver) or unresolved(autonomous_fields(driver, form)):
-                    enqueue(db, key, job.url, "Final safety check failed")
-                    counts["needs review"] += 1
+                    counts[incomplete(db, key, job.url, "Final safety check failed", options)] += 1
                     continue
                 final = autonomous_button(driver, form, SUBMIT_LABELS)
                 if not final:
-                    enqueue(db, key, job.url, "Final submit control changed")
-                    counts["needs review"] += 1
+                    counts[incomplete(db, key, job.url, "Final submit control changed", options)] += 1
                     continue
                 if external_recorded(db, job.url) or not reserve(db, key, job.url):
                     counts["previously recorded"] += 1
@@ -623,10 +665,15 @@ def run_autonomous(driver, db, options):
                 counts["submitted"] += 1
                 print("  Submission receipt detected.", flush=True)
         except WebDriverException as exc:
-            enqueue(db, key, job.url, "Browser error: " + type(exc).__name__)
-            counts["needs review"] += 1
+            counts[incomplete(db, key, job.url, "Browser error: " + type(exc).__name__, options)] += 1
+            if not browser_alive(driver):
+                print("  Browser session ended. History is saved; restart the command to resume.", flush=True)
+                break
         finally:
             time.sleep(options.auto_delay)
+        if not browser_alive(driver):
+            print("  Browser session ended. History is saved; restart the command to resume.", flush=True)
+            break
     print("Autonomous results:", ", ".join(f"{n} {status}" for status, n in counts.items()) or "no matching jobs")
 
 
@@ -681,7 +728,7 @@ def apply_job(driver, db, job_id, options):
         print(f"  No available Apply button at {url}")
         print(f"  Browser URL: {driver.current_url}")
         print(f"  Page title: {driver.title}")
-        if options.review:
+        if options.review and not options.skip_incomplete:
             return handoff(driver, db, job_id,
                            "Inspect this job in Chrome; the Apply control was not recognized", True)
         return "skipped"
@@ -786,11 +833,19 @@ def main():
     parser.add_argument("--auto-limit", type=int, default=10, help="Maximum applications attempted in one autonomous run (1-25)")
     parser.add_argument("--auto-delay", type=float, default=5, help="Seconds between employer applications (minimum 3)")
     parser.add_argument("--review-queue", action="store_true", help="List unresolved employer applications and their URLs")
+    parser.add_argument("--skip-incomplete", action="store_true", help="Skip and record applications that cannot be completed rather than pausing or queuing them")
+    parser.add_argument("--retry-skipped", action="store_true", help="Allow another attempt at previously skipped incomplete applications")
+    parser.add_argument("--retries", type=int, default=2, help="Retries for transient errors before submission (0-3)")
+    parser.add_argument("--cover-letters", action="store_true", help="Generate and fill job-specific cover letters in autonomous mode")
     parser.add_argument("--retry-queued", action="store_true", help="Reprocess unresolved forms after adding answers; never retries unconfirmed submissions")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
     mode.add_argument("--unattended", action="store_true", help="Skip forms that need manual input")
     options = parser.parse_args()
+    if not 0 <= options.retries <= 3:
+        parser.error("--retries must be 0-3")
+    if (options.retry_skipped or options.cover_letters) and not options.auto_apply:
+        parser.error("--retry-skipped and --cover-letters require --auto-apply")
     if options.retry_queued and not options.auto_apply:
         parser.error("--retry-queued requires --auto-apply")
     if options.submit_approved and (not options.auto_apply or options.review):
@@ -842,7 +897,7 @@ def main():
                     print(f"{job_id}  {status}  {url}")
                 return
             options.profile_data = read_profile(profile_path) if options.profile or profile_path.exists() else {}
-            options.assist = not options.unattended
+            options.assist = not (options.unattended or options.skip_incomplete)
             chrome = webdriver.ChromeOptions()
             chrome.page_load_strategy = "eager"
             chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
