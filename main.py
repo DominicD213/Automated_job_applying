@@ -520,6 +520,9 @@ def review_employer(driver, db, job_id, options):
                 print("  The page changed; verify the new page before autofill.")
                 continue
             try:
+                if verification(driver):
+                    print("  Complete verification yourself before autofill.")
+                    continue
                 # On known Greenhouse/Lever sites, first try the original exact
                 # provider adapter. Never automatically click a final Submit.
                 site = provider(current)
