@@ -86,6 +86,17 @@ def main():
         kind, control = search_apply(driver, waiter, seconds=3)
         assert kind == "external" and control.text == "Apply now"
         print("LOCAL BROWSER: delayed Apply control inside open shadow DOM found.")
+        buttons.write_text("""<!doctype html><html><body><main>
+        <button class="jobs-apply-button" onclick="document.body.dataset.clicked='external'">Apply</button>
+        <button aria-label="Easy Apply for Solutions Engineer" onclick="document.body.dataset.clicked='easy'"><span>→</span></button>
+        <section class="jobs-similar-jobs"><button>Easy Apply</button></section>
+        </main></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        kind, control = search_apply(driver, waiter, linkedin=True, seconds=3)
+        assert kind == "Easy Apply"
+        click_apply(driver, control)
+        assert driver.execute_script("return document.body.dataset.clicked") == "easy"
+        print("LOCAL BROWSER: Easy Apply preferred over standard Apply, including accessible label.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":
