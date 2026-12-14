@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 
-from company_sites import identity, platform, https_url, fill_current_step
+from company_sites import identity, platform, https_url, FILL_SCRIPT
 
 SUPPORTED = {"Greenhouse", "Lever", "Ashby"}
 NEXT_LABELS = {"next", "continue", "save and continue", "review application", "review your application"}
@@ -101,6 +101,9 @@ def unresolved(rows):
     for row in rows:
         label = row["label"] or row["name"] or "unlabeled field"
         kind = row["kind"]
+        if sensitive(label):
+            issues.append(label)
+            continue
         if row["readonly"]:
             continue
         if kind in {"checkbox", "radio", "combobox"}:
@@ -147,7 +150,13 @@ def prepare(driver, url, profile, answers, wait):
         return None, "Ambiguous form, redirect, or verification"
     form = forms[0]
     # Reuse the existing conservative contact field mapper, only after recognizing a form.
-    fill_current_step(driver, profile)
+    # Scope the contact mapper to the verified application form, not the entire site.
+    used = set()
+    for field_key, el in driver.execute_script(
+            FILL_SCRIPT.replace("document.querySelectorAll('input')", "arguments[0].querySelectorAll('input')"), form):
+        if field_key not in used and profile.get(field_key) and el.is_enabled() and not el.get_property("value"):
+            el.send_keys(profile[field_key])
+            used.add(field_key)
     fill_answers(driver, form, answers)
     if not eligible_url(driver.current_url, key) or challenge(driver):
         return None, "Page changed or verification required"
