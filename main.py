@@ -6,7 +6,9 @@ Requires Python 3.10+, Chrome, and Selenium 4.
 
 import argparse
 import json
+import os
 import re
+import threading
 import sqlite3
 import sys
 import time
@@ -23,6 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
 from selenium.common.exceptions import (
     NoSuchWindowException, StaleElementReferenceException, TimeoutException, WebDriverException, InvalidSessionIdException, ElementClickInterceptedException,
 )
@@ -164,6 +167,70 @@ def reserve(db, job_id, url):
             ON CONFLICT(job_id) DO UPDATE SET status='unconfirmed', url=excluded.url,
             updated=CURRENT_TIMESTAMP WHERE jobs.status IN ('skipped', 'skipped incomplete')""", (job_id, url))
         return cursor.rowcount == 1
+
+
+class StartupService(Service):
+    def start(self):
+        print("ChromeDriver located; starting its local service...", flush=True)
+        super().start()
+        print("ChromeDriver service ready; opening Chrome session...", flush=True)
+
+
+def chrome_options(profile):
+    chrome = webdriver.ChromeOptions()
+    chrome.page_load_strategy = "eager"
+    chrome.add_argument(f"--user-data-dir={profile}")
+    chrome.add_argument("--no-first-run")
+    chrome.add_argument("--no-default-browser-check")
+    # This is the runner's dedicated profile, not the user's regular Chrome.
+    # Avoid reopening old job tabs after an interrupted application run.
+    chrome.add_experimental_option("prefs", {"session.restore_on_startup": 5})
+    return chrome
+
+
+@contextmanager
+def start_browser(profile, executable=None):
+    profile = Path(profile).expanduser().resolve()
+    if executable is not None:
+        executable = Path(executable).expanduser().resolve()
+        if not executable.is_file():
+            raise ValueError(f"ChromeDriver executable not found: {executable}")
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    log_path = HOME / "chromedriver-startup.log"
+    # Selenium Manager network requests have their own timeout, independent
+    # of the WebDriver page load timeout. Respect explicit environment overrides.
+    os.environ.setdefault("SE_TIMEOUT", "15")
+    os.environ.setdefault("SE_AVOID_STATS", "true")
+    print(f"Starting Chrome with profile: {profile}", flush=True)
+    print("Checking ChromeDriver (cached driver or compatible download)...", flush=True)
+    service = StartupService(executable_path=str(executable) if executable else None,
+                             log_output=str(log_path))
+    done = threading.Event()
+    started = time.monotonic()
+
+    def progress():
+        while not done.wait(10):
+            print(f"  Still initializing Chrome ({time.monotonic() - started:.0f}s). "
+                  "If Chrome is visible, the driver may still be connecting.", flush=True)
+
+    worker = threading.Thread(target=progress, daemon=True)
+    worker.start()
+    try:
+        try:
+            driver = webdriver.Chrome(options=chrome_options(profile), service=service)
+        except WebDriverException as exc:
+            raise RuntimeError(f"Chrome startup failed: {exc.msg.splitlines()[0] if exc.msg else type(exc).__name__}. "
+                               f"Close any previous runner Chrome window and inspect {log_path}. "
+                               "Use --browser-check to diagnose without applying.") from exc
+    finally:
+        done.set()
+        worker.join()
+    print(f"Chrome ready ({time.monotonic() - started:.1f}s).", flush=True)
+    try:
+        driver.set_page_load_timeout(45)
+        yield driver
+    finally:
+        driver.quit()
 
 
 def open_linkedin_search(driver, url):
@@ -992,6 +1059,9 @@ def main():
     parser.add_argument("--pages", type=int, default=3, help="Maximum search pages per run (default: 3)")
     parser.add_argument("--profile", type=Path, help="Applicant JSON (default: ~/.job-applying/profile.json)")
     parser.add_argument("--setup", action="store_true", help="Create or update your local applicant profile")
+    parser.add_argument("--browser-check", action="store_true", help="Test Chrome startup on a local page without opening job sites")
+    parser.add_argument("--browser-profile", type=Path, help="Alternative dedicated Chrome user-data directory for diagnostics")
+    parser.add_argument("--chrome-driver", type=Path, help="Optional matching local ChromeDriver executable; bypasses Selenium Manager")
     parser.add_argument("--history", action="store_true", help="List previously recorded applications and links")
     parser.add_argument("--report", action="store_true", help="Regenerate the latest local application summary without opening Chrome")
     parser.add_argument("--easy-apply-only", action="store_true", help="Request LinkedIn Easy Apply listings and skip jobs without a confirmed Easy Apply button")
@@ -1075,6 +1145,15 @@ def main():
             setup(profile_path)
             return
         HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+        browser_profile = options.browser_profile or HOME / "chrome"
+        if options.browser_check:
+            with start_browser(browser_profile, options.chrome_driver) as driver:
+                started = time.monotonic()
+                driver.get("data:text/html,<title>Runner browser check</title><h1>Chrome is ready</h1>")
+                if driver.title != "Runner browser check":
+                    raise RuntimeError("Chrome opened but the local test page did not load.")
+                print(f"Local browser check passed ({time.monotonic() - started:.1f}s). No job sites opened.", flush=True)
+            return
         with closing(sqlite3.connect(HOME / "history.sqlite3")) as db:
             history(db)
             if options.report:
@@ -1096,16 +1175,9 @@ def main():
                 options.approved_answers = load_answers(options.answers or HOME / "answers.json")
                 if not options.profile_data:
                     raise ValueError("Run --setup before using --prefill-review.")
-            chrome = webdriver.ChromeOptions()
-            chrome.page_load_strategy = "eager"
-            chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
             options.reporter = RunReport(db, options.profile_data)
             try:
-                print("Starting Chrome with your saved application profile...", flush=True)
-                started = time.monotonic()
-                with webdriver.Chrome(options=chrome) as driver:
-                    print(f"Chrome ready ({time.monotonic() - started:.1f}s).", flush=True)
-                    driver.set_page_load_timeout(45)
+                with start_browser(browser_profile, options.chrome_driver) as driver:
                     if options.auto_apply:
                         run_autonomous(driver, db, options)
                         return

@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from company_sites import Job, board_jobs
 from cover_letters import make_letter, save_letter, resume_lines, is_letter_field
-from main import incomplete, history, review_employer, skip_reason, sign_in, same_search, open_linkedin_search
+from main import incomplete, history, review_employer, skip_reason, sign_in, same_search, open_linkedin_search, start_browser, chrome_options
 from selenium.common.exceptions import TimeoutException
 from unittest.mock import patch, Mock
 from autonomous import ensure_queue
@@ -109,6 +109,30 @@ class StableRunnerTests(unittest.TestCase):
                 self.assertEqual(review_employer(driver, db, "linkedin-123", options), "skipped")
                 fill.assert_not_called()
                 prompt.assert_called_once()
+
+    def test_chrome_startup_uses_dedicated_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "chrome"
+            chrome = chrome_options(profile)
+            self.assertIn(f"--user-data-dir={profile}", chrome.arguments)
+            self.assertIn("--no-first-run", chrome.arguments)
+            self.assertEqual(chrome.page_load_strategy, "eager")
+            self.assertEqual(chrome.experimental_options["prefs"]["session.restore_on_startup"], 5)
+            fake = Mock()
+            with patch("main.HOME", Path(tmp)), patch("main.webdriver.Chrome", return_value=fake) as create:
+                with start_browser(profile) as driver:
+                    self.assertIs(driver, fake)
+                    fake.set_page_load_timeout.assert_called_once_with(45)
+                create.assert_called_once()
+                fake.quit.assert_called_once()
+
+    def test_missing_manual_driver_fails_before_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("main.webdriver.Chrome") as create:
+                with self.assertRaises(ValueError):
+                    with start_browser(Path(tmp) / "chrome", Path(tmp) / "missing.exe"):
+                        pass
+                create.assert_not_called()
 
     def test_saved_session_opens_search_once(self):
         target = "https://www.linkedin.com/jobs/search/?keywords=Engineer&start=0"
