@@ -6,6 +6,7 @@ import time
 from urllib.error import HTTPError, URLError
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
@@ -242,3 +243,51 @@ def fill_current_step(driver, profile, root=None):
         used.add(key)
         count += 1
     return count
+
+
+# Workday can render an unlabeled, visually hidden file input behind its drop zone.
+WORKDAY_RESUME_SCRIPT = """
+const headings = [...document.querySelectorAll('h1,h2,h3,[role=heading]')];
+const heading = headings.find(e => e.getClientRects().length &&
+    /^autofill with (?:resume|résumé|cv)$/i.test((e.innerText || '').trim()));
+if (!heading) return {state:'missing'};
+const files = [...document.querySelectorAll('input[type=file]')].filter(e => !e.disabled);
+if (files.length !== 1) return {state:'ambiguous'};
+const e = files[0];
+const context = [e.getAttribute('aria-label'), e.name, e.id,
+    ...Array.from(e.labels || []).map(x => x.innerText)].join(' ');
+if (/cover.?letter|transcript|certificate|photo/i.test(context)) return {state:'ambiguous'};
+if (e.files && e.files.length) return {state:'attached'};
+return {state:'ready', element:e};
+"""
+
+
+def workday_resume_step(url):
+    return (https_url(url) and platform(url) == "Workday"
+            and bool(re.search(r"/apply/autofillWithResume/?$", urlsplit(url).path, re.I)))
+
+
+def attach_resume_on_step(driver, profile):
+    """Only attach to a unique input on a confirmed résumé-specific Workday step."""
+    if not workday_resume_step(driver.current_url):
+        return 0, "Not a recognized Workday résumé upload step"
+    path = Path(profile.get("resume") or "").expanduser()
+    if not path.is_file():
+        return 0, "Résumé file not found; check --setup"
+    if path.suffix.lower() not in {".doc", ".docx", ".html", ".pdf", ".txt"}:
+        return 0, "Résumé format not recognized for Workday"
+    if path.stat().st_size > 5_000_000:
+        return 0, "Résumé exceeds the 5 MB upload limit"
+    result = driver.execute_script(WORKDAY_RESUME_SCRIPT)
+    if result["state"] == "attached":
+        return 0, "A file is already selected; review it in Chrome"
+    if result["state"] != "ready":
+        return 0, "Could not uniquely identify the résumé input; use Select file manually"
+    element = result["element"]
+    accept = (element.get_attribute("accept") or "").lower()
+    # The visible upload page lists supported types; honor explicit extension restrictions too.
+    extensions = {x.strip() for x in accept.split(",") if x.strip().startswith(".")}
+    if extensions and path.suffix.lower() not in extensions:
+        return 0, "The upload input does not accept your résumé extension"
+    element.send_keys(str(path.resolve()))
+    return 1, "Résumé selected; verify upload completion in Chrome before continuing"

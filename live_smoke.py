@@ -117,6 +117,23 @@ def main():
         assert "Base salary" in posting.description
         assert "Not part of the job description" not in posting.description
         print("LOCAL BROWSER: visible About the job heading fallback verified.")
+        from company_sites import WORKDAY_RESUME_SCRIPT
+        from unittest.mock import patch
+        from company_sites import attach_resume_on_step
+        buttons.write_text("""<!doctype html><html><body><main>
+        <h2>Autofill with Resume</h2><p>Upload a resume or CV</p>
+        <input type=file accept=".docx,.pdf,.txt" style="display:none">
+        <button onclick="document.body.dataset.continued='yes'">Continue</button>
+        </main></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        # Test the same DOM and file upload logic locally, without a real applicant.
+        with patch("company_sites.workday_resume_step", return_value=True):
+            count, message = attach_resume_on_step(driver, profile)
+            assert count == 1, message
+            assert driver.execute_script("return document.querySelector('input').files[0].name") == resume.name
+            assert attach_resume_on_step(driver, profile)[0] == 0
+            assert driver.execute_script("return document.body.dataset.continued") is None
+        print("LOCAL BROWSER: hidden Workday-style resume input filled; no Continue or Submit clicked.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

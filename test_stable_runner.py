@@ -134,6 +134,13 @@ class StableRunnerTests(unittest.TestCase):
                         pass
                 create.assert_not_called()
 
+    def test_workday_resume_route_is_narrow(self):
+        from company_sites import workday_resume_step
+        url = "https://litera.wd12.myworkdayjobs.com/en-US/Litera_Careers/job/Raleigh-NC/Role_R-501404/apply/autofillWithResume?source=LinkedIn"
+        self.assertTrue(workday_resume_step(url))
+        self.assertFalse(workday_resume_step(url.replace("autofillWithResume", "myInformation")))
+        self.assertFalse(workday_resume_step(url.replace("litera.wd12.myworkdayjobs.com", "example.com")))
+
     def test_saved_session_opens_search_once(self):
         target = "https://www.linkedin.com/jobs/search/?keywords=Engineer&start=0"
         driver = Mock(current_url=target)

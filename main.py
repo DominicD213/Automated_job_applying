@@ -19,7 +19,7 @@ from apply_discovery import search_apply, click_apply, discover
 from cover_letters import resume_lines, make_letter, save_letter
 from company_sites import Job
 from career_filters import QUERIES, assess, posting_details
-from company_sites import DEFAULT_BOARDS, https_url, identity, platform, parse_board, ranked_jobs, fill_current_step
+from company_sites import DEFAULT_BOARDS, https_url, identity, platform, parse_board, ranked_jobs, fill_current_step, workday_resume_step, attach_resume_on_step
 from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -653,7 +653,12 @@ def review_employer(driver, db, job_id, options, job=None):
     status = "unconfirmed"
     if getattr(options, "prefill_review", False) and options.profile_data:
         try:
-            form, reason = locate_application(driver, url, wait)
+            if workday_resume_step(driver.current_url):
+                count, message = attach_resume_on_step(driver, options.profile_data)
+                print("  " + message, flush=True)
+                form, reason = None, "Review résumé upload and click Continue yourself"
+            else:
+                form, reason = locate_application(driver, url, wait)
             if form is not None:
                 assisted_prefill(driver, form, options, job)
                 issues = preview_required(driver, form, options.profile_data)
@@ -679,6 +684,11 @@ def review_employer(driver, db, job_id, options, job=None):
                 if verification(driver):
                     print("  Complete verification yourself before autofill.")
                     continue
+                if workday_resume_step(current):
+                    count, message = attach_resume_on_step(driver, options.profile_data)
+                    print("  " + message, flush=True)
+                    print("  Click Continue yourself after verifying the upload.", flush=True)
+                    continue
                 # On known Greenhouse/Lever sites, first try the original exact
                 # provider adapter. Never automatically click a final Submit.
                 site = provider(current)
@@ -700,7 +710,9 @@ def review_employer(driver, db, job_id, options, job=None):
                     continue
                 count = fill_current_step(driver, options.profile_data)
                 print(f"  Filled {count} additional recognized field(s). Complete remaining questions yourself.")
-            except WebDriverException as exc:
+                if not count:
+                    print("  No compatible fields detected on this step. Use the visible browser controls rather than repeating f.", flush=True)
+            except (WebDriverException, OSError, ValueError) as exc:
                 print(f"  Autofill stopped ({type(exc).__name__}); complete this step manually.")
             print("  Navigate to the next step in Chrome, then select autofill again if needed.")
             continue
