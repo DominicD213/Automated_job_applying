@@ -221,6 +221,27 @@ def main():
             ids = collect_page(driver)
         assert set(ids)=={"111","222","333","444"}, ids
         print("LOCAL BROWSER: delayed multi-container search results collected without detail-panel links.")
+        from autonomous import learn_current_answers, remaining_required
+        buttons.write_text("""<!doctype html><html><body><form>
+        <label>Country*<select required><option value="">Select</option><option>United States</option><option>Canada</option></select></label>
+        <label for="relocate">Interested in relocation?*</label>
+        <div class="select__control"><input id="relocate" role="combobox" aria-required="true" aria-expanded="false" aria-controls="choices" readonly onclick="this.setAttribute('aria-expanded','true');document.querySelector('#choices').hidden=false"></div>
+        <div id="choices" role="listbox" hidden><div role="option" onclick="pick(this)">Yes</div><div role="option" onclick="pick(this)">No</div></div>
+        <label>Are you legally authorized to work?*<input required></label>
+        </form><script>
+        function pick(e){const c=document.querySelector('#relocate');c.setAttribute('aria-valuetext',e.innerText);c.setAttribute('aria-expanded','false');document.querySelector('#choices').hidden=true;}
+        document.querySelector('#relocate').readOnly=false;
+        </script></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        form=driver.find_element(By.TAG_NAME,"form")
+        learned={}
+        answer_path=folder/"learned-test.json"
+        with patch("builtins.input",side_effect=["1","y","2"]):
+            assert learn_current_answers(driver,form,learned,answer_path)==2
+        assert learned=={"country":"United States"}, learned
+        assert driver.execute_script("return document.querySelector('#relocate').getAttribute('aria-valuetext')")=="No"
+        assert remaining_required(driver,form)==["Are you legally authorized to work?*"]
+        print("LOCAL BROWSER: native select and custom dropdown answered; sensitive question left manual.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

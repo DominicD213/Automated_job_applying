@@ -12,7 +12,7 @@ import threading
 import sqlite3
 import sys
 import time
-from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter, form_candidates, learn_current_answers
+from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter, form_candidates, learn_current_answers, remaining_required
 from employer_accounts import account_scope, account_form, assist_account
 from collections import Counter
 from application_report import RunReport, render_report
@@ -678,13 +678,21 @@ def assisted_prefill(driver, form, options, job=None):
     """Fill only a verified current form; leave submission and attestations manual."""
     count = fill_current_step(driver, options.profile_data, root=form)
     count += fill_answers(driver, form, getattr(options, "approved_answers", {}))
-    if getattr(options, "learn_answers", False):
-        count += learn_current_answers(driver, form, options.approved_answers, options.answers or HOME / "answers.json")
     if getattr(options, "cover_letters", False) and job and job.description and options.profile_data.get("resume"):
         saved = fill_cover_letter(driver, form, job, options.profile_data, HOME / "cover_letters")
         if saved:
             print("  Job-specific cover letter prepared; review before submitting.", flush=True)
-    print(f"  Prefilled {count} recognized field(s). Review remaining questions in Chrome.", flush=True)
+    if getattr(options, "learn_answers", False):
+        count += learn_current_answers(driver, form, options.approved_answers, options.answers or HOME / "answers.json")
+    print(f"  Prefilled {count} recognized field(s).", flush=True)
+    pending = remaining_required(driver, form)
+    if pending:
+        print(f"  {len(pending)} required field(s) still need manual review:", flush=True)
+        for label in pending:
+            print("    - " + label, flush=True)
+        print("  Complete these in Chrome; repeating autofill cannot answer unsupported or sensitive fields.", flush=True)
+    else:
+        print("  No outstanding required fields recognized. Review the whole form in Chrome before submitting.", flush=True)
     return count
 
 

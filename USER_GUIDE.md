@@ -325,3 +325,7 @@ Add `--accounts` to the assisted review command. On a recognized Workday tenant,
 ### Diagnose search pages that report only one job
 
 Use `py main.py --search-check --keywords "Solutions Engineer" --location "North Carolina" --pages 1` to collect job IDs without opening applications or filtering them against history. Search discovery waits for the result cards to stabilize, scans multiple result containers, and stops repeated pages within each search. Normal searches show eligible counts and the exact history status that excluded a job. Do not delete history to fix result discovery: submitted and unconfirmed jobs remain protected. `--retry-skipped` only reconsiders explicit skips, not unconfirmed or submitted jobs.
+
+### Complete the questions after initial prefill
+
+With --learn-answers, recognized ordinary required text and native select questions are prompted even if they are not reusable. Associated ARIA dropdown lists can display numbered choices. Only explicitly approved reusable answers are stored. Employer-specific answers are used once. Legal eligibility, consent, sensitive disclosures, searchable/ambiguous controls and unsupported widgets remain manual. A list of outstanding required fields is printed after prefill, rather than silently repeating a zero-field result. If the application is already submitted or under interview, do not submit a duplicate.

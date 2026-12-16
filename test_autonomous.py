@@ -47,6 +47,21 @@ class AutonomousTests(unittest.TestCase):
                 self.assertEqual(learn_current_answers(None, None, answers, path), 1)
                 self.assertEqual(load_answers(path), {"current city": "Raleigh"})
 
+    def test_one_time_question_not_saved_and_sensitive_stays_manual(self):
+        from autonomous import learn_current_answers, choose_index
+        from unittest.mock import patch
+        rows = [self.row(label="Why do you want this job?",kind="textarea",value=""),
+                self.row(label="Are you legally authorized to work?",kind="text",value="")]
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "answers.json"
+            with patch("autonomous.fields", return_value=rows), patch("autonomous.fill_answers",return_value=1) as fill, patch("builtins.input",side_effect=["Customer integration"]) as ask:
+                self.assertEqual(learn_current_answers(None,None,{},path),1)
+                self.assertFalse(path.exists())
+                ask.assert_called_once()
+                fill.assert_called_once()
+        self.assertEqual(choose_index("2",["No","Yes"]), "Yes")
+        self.assertIsNone(choose_index("Maybe",["No","Yes"]))
+
     def test_identity(self):
         self.assertTrue(eligible_url("https://job-boards.greenhouse.io/example/jobs/123", "greenhouse:123"))
         self.assertFalse(eligible_url("https://job-boards.greenhouse.io/example/jobs/124", "greenhouse:123"))

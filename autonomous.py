@@ -54,11 +54,20 @@ const label = e => (Array.from(e.labels||[]).map(x=>x.innerText).join(' ') ||
     e.getAttribute('aria-label') ||
     (e.getAttribute('aria-labelledby')||'').split(/\\s+/).map(id=>document.getElementById(id)?.innerText||'').join(' ') ||
     '').trim();
-const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && !e.closest('[hidden],[aria-hidden=true],[inert]');
+const selected = e => {
+  if(e.tagName==='SELECT') {
+    const o=e.selectedOptions[0];
+    return o && o.value && !o.disabled && !/^select(?: an? option| one)?\\.?\\.\\.?$/i.test(o.text.trim()) ? o.text.trim() : '';
+  }
+  if(e.getAttribute('role')!=='combobox') return '';
+  const control=e.closest('.select__control,[class*="-control"]');
+  return e.getAttribute('aria-valuetext') || control?.querySelector('.select__single-value,[class*="-singleValue"]')?.innerText?.trim() || '';
+};
 return Array.from(root.querySelectorAll('input,textarea,select,[role=combobox],[role=checkbox],[role=radio]')).filter(e=>
   !e.disabled && (visible(e)||e.type==='file') && !['hidden','submit','button','reset','image'].includes(e.type)
 ).map(e=>({element:e,label:label(e),kind:(e.tagName==='SELECT'?'select':e.tagName==='TEXTAREA'?'textarea':e.getAttribute('role')||e.type||'unknown'),
-  required:!!e.required || e.getAttribute('aria-required')==='true', value:e.value||'', checked:!!e.checked,
+  required:!!e.required || e.getAttribute('aria-required')==='true' || /\*\s*$/.test(label(e)), value:e.value||'', selected:selected(e), checked:!!e.checked,
   readonly:!!e.readOnly, name:e.name||'', invalid:e.getAttribute('aria-invalid')==='true'||(e.willValidate&&!e.validity.valid)}));
 """
 
@@ -112,7 +121,7 @@ def sensitive(label):
 REUSABLE_LABELS = {
     "current city", "current location", "location city", "where are you currently located",
     "what city do you currently live in", "what is your current city of residence",
-    "city", "state", "postal code", "zip code", "linkedin profile", "linkedin url",
+    "city", "state", "country", "country of residence", "postal code", "zip code", "linkedin profile", "linkedin url",
     "website", "personal website", "portfolio", "portfolio url", "preferred first name",
 }
 
@@ -141,34 +150,137 @@ def save_approved_answer(path, answers, label, value):
     return True
 
 
+def manual_only_question(label):
+    # The applicant must personally handle legal attestations, sensitive
+    # disclosures, security/eligibility, and consent. Never reuse these answers.
+    return sensitive(label) or bool(re.search(
+        r"\b(?:password|passcode|verification code|security clearance|export control|export controls|deemed export|citizenship|citizen|work authorization|authorized to work|sponsorship|immigration|visa|criminal|conviction|fugitive|prohibited possessor|contractual obligations|identity verification|authorization to work|age of|years of age|at least 18)\b",
+        normalize(label)))
+
+
+def question_filled(row):
+    if row["kind"] in {"select", "combobox"} and "selected" in row:
+        return bool(row["selected"])
+    if row["kind"] in {"checkbox", "radio"}:
+        return bool(row["checked"])
+    return bool(row["value"])
+
+
+def visible_combo_options(driver, element):
+    # Only use an explicitly associated listbox, never unrelated page options.
+    return driver.execute_script("""
+        const e=arguments[0];
+        const ids=(e.getAttribute('aria-controls')||e.getAttribute('aria-owns')||'').split(/\\s+/).filter(Boolean);
+        const roots=ids.map(id=>document.getElementById(id)).filter(Boolean);
+        const shown=x=>x.getClientRects().length && getComputedStyle(x).visibility==='visible' &&
+          !x.closest('[hidden],[aria-hidden=true],[inert]');
+        return [...new Set(roots.flatMap(root=>[...root.querySelectorAll('[role=option]')]))]
+          .filter(x=>shown(x) && x.getAttribute('aria-disabled')!=='true' && x.innerText.trim())
+          .map(x=>({element:x,text:x.innerText.trim()}));
+    """, element)
+
+
+def combo_choices(driver, row):
+    from selenium.webdriver.support.ui import WebDriverWait
+    element = row["element"]
+    if element.get_attribute("aria-expanded") != "true":
+        element.click()
+    try:
+        return WebDriverWait(driver, 3, poll_frequency=.2).until(
+            lambda d: visible_combo_options(d, element) or False)
+    except TimeoutException:
+        return []
+
+
+def choose_index(answer, choices):
+    if answer.isdecimal() and 1 <= int(answer) <= len(choices):
+        return choices[int(answer)-1]
+    matches = [choice for choice in choices if normalize(choice) == normalize(answer)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def enter_combo_answer(driver, row, answer):
+    element = row["element"]
+    options = combo_choices(driver, row)
+    matches = [o for o in options if normalize(o["text"]) == normalize(answer)]
+    if len(matches) != 1:
+        return False
+    matches[0]["element"].click()
+    return True
+
+
+def remaining_required(driver, form):
+    missing = []
+    for row in fields(driver, form):
+        if row["readonly"] or not row["required"]:
+            continue
+        label = row["label"] or row["name"] or "Unlabeled required field"
+        if not question_filled(row) or row["invalid"] or manual_only_question(label):
+            # Manual-only items are listed for review, even if populated.
+            missing.append(label)
+    return list(dict.fromkeys(missing))
+
+
 def learn_current_answers(driver, form, answers, path):
-    """Ask for a reusable answer; persist only with the applicant's consent."""
+    """Prompt for ordinary unanswered fields; save only approved reusable ones."""
     from selenium.webdriver.support.ui import Select
+    from selenium.webdriver.common.keys import Keys
     count = 0
     seen = set()
     for row in fields(driver, form):
         label = row["label"]
         key = normalize(label)
-        if (key in seen or not reusable_question(label) or not row["required"] or
-                row["readonly"] or row["value"] or key in answers):
-            continue
-        if row["kind"] not in {"text", "textarea", "url", "select"}:
+        if (not key or key in seen or manual_only_question(label) or not row["required"]
+                or row["readonly"] or question_filled(row)
+                or row["kind"] not in {"text", "textarea", "url", "number", "tel", "email", "select", "combobox"}):
             continue
         seen.add(key)
-        print("  Question: " + label, flush=True)
-        if row["kind"] == "select":
-            choices = [o.text for o in Select(row["element"]).options
-                       if o.is_enabled() and o.get_attribute("value")]
-            print("  Choices: " + " | ".join(choices[:25]), flush=True)
-        value = input("  Answer (Enter to leave manual): ").strip()
-        if not value:
-            continue
-        if not fill_answers(driver, form, {key: value}):
-            print("  Could not enter that answer; complete it in Chrome.", flush=True)
-            continue
-        count += 1
-        if input("  Remember this answer locally for future applications? [y/N]: ").strip().lower() in {"y", "yes"}:
-            save_approved_answer(path, answers, label, value)
+        try:
+            choices = []
+            if row["kind"] == "select":
+                choices = [o.text for o in Select(row["element"]).options
+                           if o.is_enabled() and o.get_attribute("value") and o.text.strip()]
+            elif row["kind"] == "combobox":
+                choices = [o["text"] for o in combo_choices(driver, row)]
+                if not choices:
+                    print("  Complete this searchable or unsupported dropdown in Chrome: " + label, flush=True)
+                    continue
+            if key in answers and reusable_question(label) and row["kind"] == "combobox":
+                if enter_combo_answer(driver, row, answers[key]):
+                    print("  Reused saved answer: " + label, flush=True)
+                    count += 1
+                    continue
+            print("  Question: " + label, flush=True)
+            if choices:
+                for i, choice in enumerate(choices[:40], 1):
+                    print(f"    {i}. {choice}", flush=True)
+                if len(choices) > 40:
+                    print("    More options available in Chrome; type exact option text or complete manually.", flush=True)
+            value = input("  Answer or option number (Enter to leave manual): ").strip()
+            if not value:
+                if row["kind"] == "combobox":
+                    row["element"].send_keys(Keys.ESCAPE)
+                continue
+            if choices:
+                value = choose_index(value, choices)
+                if value is None:
+                    print("  Choice not recognized; complete this question in Chrome.", flush=True)
+                    continue
+            if row["kind"] == "combobox":
+                entered = enter_combo_answer(driver, row, value)
+            else:
+                entered = bool(fill_answers(driver, form, {key: value}))
+            if not entered:
+                print("  Could not enter that answer; complete it in Chrome.", flush=True)
+                continue
+            count += 1
+            if reusable_question(label):
+                if input("  Remember this answer locally for future applications? [y/N]: ").strip().lower() in {"y", "yes"}:
+                    save_approved_answer(path, answers, label, value)
+            else:
+                print("  Answer used for this application only.", flush=True)
+        except WebDriverException:
+            print("  Field changed or could not be selected; finish it in Chrome: " + label, flush=True)
     return count
 
 
@@ -177,7 +289,7 @@ def fill_answers(driver, form, answers):
     used = 0
     for row in fields(driver, form):
         key = normalize(row["label"])
-        if not key or sensitive(key) or key not in answers or row["readonly"] or row["value"]:
+        if not key or manual_only_question(key) or key not in answers or row["readonly"] or question_filled(row):
             continue
         answer = answers[key]
         el, kind = row["element"], row["kind"]
@@ -331,10 +443,10 @@ def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None
             el.send_keys(profile[field_key])
             used.add(field_key)
     fill_answers(driver, form, answers)
-    if learn_path is not None:
-        learn_current_answers(driver, form, answers, learn_path)
     if job is not None and letter_directory is not None:
         fill_cover_letter(driver, form, job, profile, letter_directory)
+    if learn_path is not None:
+        learn_current_answers(driver, form, answers, learn_path)
     if not eligible_url(driver.current_url, key) or challenge(driver):
         return None, "Page changed or verification required"
     current_fields = fields(driver, form)
