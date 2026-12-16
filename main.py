@@ -150,7 +150,31 @@ def history(db):
     db.execute("""CREATE TABLE IF NOT EXISTS jobs (
         job_id TEXT PRIMARY KEY, status TEXT NOT NULL, url TEXT NOT NULL,
         updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS manual_skips (
+        job_id TEXT PRIMARY KEY, url TEXT NOT NULL,
+        updated TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
     db.commit()
+
+
+def manually_skipped(db, job_id, url=None):
+    keys = {job_id}
+    if url:
+        keys.add(identity(url))
+    return any(key and db.execute("SELECT 1 FROM manual_skips WHERE job_id=?", (key,)).fetchone()
+               for key in keys)
+
+
+def remember_manual_skip(db, job_id, url, employer_key=None):
+    # Record both the discovery ID and the canonical employer posting ID.
+    # Call only after an explicit user skip; automatic failures remain retryable.
+    keys = {job_id, employer_key, identity(url)} - {None}
+    ensure_queue(db)
+    with db:
+        for key in keys:
+            db.execute("""INSERT INTO manual_skips(job_id,url) VALUES(?,?)
+                ON CONFLICT(job_id) DO UPDATE SET url=excluded.url,updated=CURRENT_TIMESTAMP""", (key, url))
+            db.execute("DELETE FROM employer_review WHERE job_id=?", (key,))
+    print("  Skipped by you; moving to the next job. Use --retry-skipped to reconsider.", flush=True)
 
 
 def record(db, job_id, status, url):
@@ -340,7 +364,7 @@ def job_tab(driver):
                     driver.switch_to.window(handle)
                     driver.close()
                 except WebDriverException:
-                    pass
+                    print("  Could not close an application tab; close it manually if still visible.", flush=True)
             remaining = driver.window_handles
             if original in remaining:
                 driver.switch_to.window(original)
@@ -495,8 +519,14 @@ def handoff(driver, db, job_id, reason, interactive):
     if not reserve(db, job_id, url):
         return "already recorded"
     print("  Finish in the browser. Once done, choose the result in this terminal.")
-    answer = input("  [a] Submitted and confirmed, [s] skipped without submitting, [Enter] unsure: ").strip().lower()
-    status = {"a": "reported submitted", "s": "skipped"}.get(answer, "unconfirmed")
+    while True:
+        answer = input("  [a] Submitted and confirmed, [s] Skip without submitting, [Enter] Unsure: ").strip().lower()
+        if answer in {"a", "s", "skip", ""}:
+            break
+        print("  Enter a, s (skip), or press Enter if unsure.", flush=True)
+    status = {"a": "reported submitted", "s": "skipped", "skip": "skipped"}.get(answer, "unconfirmed")
+    if status == "skipped":
+        remember_manual_skip(db, job_id, url)
     record(db, job_id, status, url)
     return status
 
@@ -619,6 +649,9 @@ def review_employer(driver, db, job_id, options, job=None):
         if job_id != identity(url):
             record(db, job_id, previous_status, url)
         return "already recorded"
+    if not getattr(options, "retry_skipped", False) and manually_skipped(db, job_id, url):
+        print("  Previously skipped by you; moving on.", flush=True)
+        return "skipped"
     if options.skip_incomplete:
         # Inspect the actual verified form before skipping. Do not type or upload
         # anything until the applicant chooses autofill in review mode.
@@ -716,8 +749,13 @@ def review_employer(driver, db, job_id, options, job=None):
                 print(f"  Autofill stopped ({type(exc).__name__}); complete this step manually.")
             print("  Navigate to the next step in Chrome, then select autofill again if needed.")
             continue
-        status = {"a": "reported submitted", "s": "skipped"}.get(answer, "unconfirmed")
+        if answer not in {"a", "s", "skip", ""}:
+            print("  Enter f, a, s (skip), or press Enter if unsure.", flush=True)
+            continue
+        status = {"a": "reported submitted", "s": "skipped", "skip": "skipped"}.get(answer, "unconfirmed")
         break
+    if status == "skipped":
+        remember_manual_skip(db, job_id, url, key)
     record(db, key, status, url)
     ensure_queue(db)
     if status == "reported submitted":
@@ -749,6 +787,8 @@ def incomplete(db, key, url, reason, options):
 
 
 def skip_reason(db, key, status):
+    if status == "skipped" and manually_skipped(db, key):
+        return "Explicitly skipped by applicant"
     if status != "skipped incomplete":
         return ""
     row = db.execute("SELECT reason FROM application_skips WHERE job_id=?", (key,)).fetchone()
@@ -778,7 +818,7 @@ def run_autonomous(driver, db, options):
         if not key or external_recorded(db, job.url):
             counts["previously recorded"] += 1
             continue
-        if not options.retry_skipped and db.execute("SELECT 1 FROM jobs WHERE job_id=? AND status='skipped incomplete'", (key,)).fetchone():
+        if not options.retry_skipped and (manually_skipped(db, key, job.url) or db.execute("SELECT 1 FROM jobs WHERE job_id=? AND status='skipped incomplete'", (key,)).fetchone()):
             counts["previously skipped"] += 1
             continue
         if not options.retry_queued and db.execute("SELECT 1 FROM employer_review WHERE job_id=?", (key,)).fetchone():
@@ -890,6 +930,10 @@ def run_company_sites(driver, db, options):
             continue
         if key in seen or external_recorded(db, url):
             counts["previously recorded"] += 1
+            continue
+        if not getattr(options, "retry_skipped", False) and manually_skipped(db, key, url):
+            print(f"  Previously skipped by you: {url}", flush=True)
+            counts["previously skipped"] += 1
             continue
         seen.add(key)
         job = metadata.get(key)
@@ -1032,6 +1076,10 @@ def run(driver, db, options):
                     if existing and existing[0] in LOCKED:
                         counts["previously recorded"] += 1
                         continue
+                    if not getattr(options, "retry_skipped", False) and manually_skipped(db, job_id):
+                        print(f"  Previously skipped by you: LinkedIn job {job_id}", flush=True)
+                        counts["previously skipped"] += 1
+                        continue
                     score = 0
                     if options.career_fit and getattr(options, "rank_first", False):
                         print(f"  Pre-ranking listing {job_id}...", flush=True)
@@ -1097,7 +1145,7 @@ def main():
     parser.add_argument("--auto-delay", type=float, default=5, help="Seconds between employer applications (minimum 3)")
     parser.add_argument("--review-queue", action="store_true", help="List unresolved employer applications and their URLs")
     parser.add_argument("--skip-incomplete", action="store_true", help="Skip and record applications that cannot be completed rather than pausing or queuing them")
-    parser.add_argument("--retry-skipped", action="store_true", help="Allow another attempt at previously skipped incomplete applications")
+    parser.add_argument("--retry-skipped", action="store_true", help="Reconsider manually skipped jobs and automatically skipped incomplete employer jobs")
     parser.add_argument("--retries", type=int, default=2, help="Retries for transient errors before submission (0-3)")
     parser.add_argument("--cover-letters", action="store_true", help="Generate and fill job-specific cover letters on recognized employer forms")
     parser.add_argument("--prefill-review", action="store_true", help="Prefill recognized fields on verified forms, then leave the application open for manual review")
@@ -1108,8 +1156,6 @@ def main():
     options = parser.parse_args()
     if not 0 <= options.retries <= 3:
         parser.error("--retries must be 0-3")
-    if options.retry_skipped and not options.auto_apply:
-        parser.error("--retry-skipped requires --auto-apply")
     if options.cover_letters and not (options.auto_apply or options.prefill_review):
         parser.error("--cover-letters requires --auto-apply or --prefill-review")
     if options.prefill_review and (options.auto_apply or options.unattended or options.skip_incomplete):
@@ -1178,7 +1224,7 @@ def main():
                 return
             if options.history:
                 db.execute("CREATE TABLE IF NOT EXISTS application_skips (job_id TEXT PRIMARY KEY, reason TEXT NOT NULL)")
-                for job_id, status, url, reason in db.execute("SELECT jobs.job_id, jobs.status, jobs.url, CASE WHEN jobs.status=\'skipped incomplete\' THEN application_skips.reason ELSE NULL END FROM jobs LEFT JOIN application_skips ON jobs.job_id=application_skips.job_id ORDER BY jobs.updated DESC"):
+                for job_id, status, url, reason in db.execute("SELECT jobs.job_id, jobs.status, jobs.url, CASE WHEN jobs.status=\'skipped incomplete\' THEN application_skips.reason WHEN jobs.status=\'skipped\' AND EXISTS (SELECT 1 FROM manual_skips WHERE manual_skips.job_id=jobs.job_id) THEN \'Explicitly skipped by applicant\' ELSE NULL END FROM jobs LEFT JOIN application_skips ON jobs.job_id=application_skips.job_id ORDER BY jobs.updated DESC"):
                     print(f"{job_id}  {status}  {url}" + (f"  | {reason}" if reason else ""))
                 return
             options.profile_data = read_profile(profile_path) if options.profile or profile_path.exists() else {}

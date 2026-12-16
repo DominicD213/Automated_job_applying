@@ -66,6 +66,43 @@ class StableRunnerTests(unittest.TestCase):
                 preview.assert_called_once()
                 prompt.assert_called_once()
 
+    def test_manual_skip_persists_for_linkedin_and_employer(self):
+        from main import manually_skipped
+        url = "https://job-boards.greenhouse.io/example/jobs/123"
+        driver = Mock(current_url=url)
+        options = SimpleNamespace(skip_incomplete=False, assist=True, review=True, profile_data={})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "history.sqlite3"
+            with sqlite3.connect(path) as db:
+                history(db)
+                ensure_queue(db)
+                from autonomous import enqueue
+                enqueue(db, "greenhouse:123", url, "Old queued form")
+                with patch("builtins.input", return_value="skip"):
+                    self.assertEqual(review_employer(driver, db, "linkedin-123", options), "skipped")
+                self.assertTrue(manually_skipped(db, "linkedin-123"))
+                self.assertTrue(manually_skipped(db, "other-linkedin-id", url + "?source=LinkedIn"))
+                self.assertEqual(skip_reason(db, "linkedin-123", "skipped"), "Explicitly skipped by applicant")
+                self.assertEqual(db.execute("SELECT count(*) FROM employer_review").fetchone()[0], 0)
+            with sqlite3.connect(path) as db:
+                history(db)
+                with patch("builtins.input") as prompt:
+                    self.assertEqual(review_employer(driver, db, "other-linkedin-id", options), "skipped")
+                    prompt.assert_not_called()
+                options.retry_skipped = True
+                with patch("builtins.input", return_value="s") as prompt:
+                    self.assertEqual(review_employer(driver, db, "other-linkedin-id", options), "skipped")
+                    prompt.assert_called_once()
+
+    def test_automatic_failure_is_not_a_manual_skip(self):
+        from main import manually_skipped
+        with sqlite3.connect(":memory:") as db:
+            history(db)
+            ensure_queue(db)
+            incomplete(db, "key", "https://example.com/job", "Missing answer",
+                       SimpleNamespace(skip_incomplete=True))
+            self.assertFalse(manually_skipped(db, "key"))
+
     def test_review_skip_records_missing_required_answer(self):
         url = "https://job-boards.greenhouse.io/example/jobs/123"
         driver = Mock(current_url=url)

@@ -234,7 +234,7 @@ Unknown questions and sensitive attestations still need review. Never commit the
 | --pages 3 | Search three pages per LinkedIn query |
 | --auto-limit 10 | Attempt up to ten autonomous jobs (1–25) |
 | --auto-delay 5 | Seconds between autonomous attempts (3–300) |
-| --retry-skipped | Reconsider skipped autonomous jobs |
+| --retry-skipped | Reconsider explicit skips or skipped incomplete autonomous jobs |
 | --retry-queued | Reconsider queued autonomous jobs |
 | --retries 2 | Transient preparation retries (0–3) |
 | --review | Require manual final review |
@@ -288,7 +288,7 @@ The runner opens the first LinkedIn job search directly, reuses the saved Chrome
 py main.py --career-fit --company-sites --location "North Carolina" --no-remote --pages 3 --review --prefill-review --cover-letters
 ```
 
-This fills recognized contact fields, résumé uploads and compatible saved exact-label answers on verified employer forms before pausing. It also prefills recognized LinkedIn Easy Apply fields and keeps unsupported external applications open for manual completion. Optional cover letters are generated for recognized external forms when job-description and résumé evidence are available. It does not click final Submit. Complete remaining fields and any legal attestations yourself, submit in Chrome, then enter `a` after confirming the receipt. Enter `s` only to skip without submitting, or Enter for an uncertain outcome. Do not combine this mode with strict `--skip-incomplete`. Previously skipped applications can be encountered again; submitted or unconfirmed applications stay protected.
+This fills recognized contact fields, résumé uploads and compatible saved exact-label answers on verified employer forms before pausing. It also prefills recognized LinkedIn Easy Apply fields and keeps unsupported external applications open for manual completion. Optional cover letters are generated for recognized external forms when job-description and résumé evidence are available. It does not click final Submit. Complete remaining fields and any legal attestations yourself, submit in Chrome, then enter `a` after confirming the receipt. Enter `s` only to skip without submitting, or Enter for an uncertain outcome. Do not combine this mode with strict `--skip-incomplete`. Automatically skipped applications can be encountered again in assisted mode; explicitly skipped applications stay excluded unless you use --retry-skipped. Submitted or unconfirmed applications stay protected.
 
 ### Diagnose a blank Chrome window before LinkedIn opens
 
@@ -301,3 +301,7 @@ On recognized Workday `Autofill with Resume` pages, assisted mode and the `f` co
 ### Greenhouse reCAPTCHA badge and assisted review
 
 A standard invisible reCAPTCHA informational badge can coexist with an ordinary application form. In assisted review only, the runner distinguishes that specific badge from an active or ambiguous verification control, so recognized fields can be entered normally. It does not interact with CAPTCHA controls, hide them, solve them, or automate submission through them. Complete any actual challenge yourself. The stricter autonomous verification and submission checks remain in effect.
+
+### Explicitly skipping a job
+
+At a PowerShell review prompt, type `s` (or `skip`) and press Enter. This records a manual skip locally, closes the runner-created application tabs on return to the search loop, and excludes recognized copies of the vacancy from later searches and future runs. `--retry-skipped` deliberately permits reconsidering these jobs. Automatic form failures are recorded separately. Skips recorded before this feature did not distinguish user choice from automatic failure, so those older entries remain eligible for review. No employer-side application is withdrawn or deleted.
