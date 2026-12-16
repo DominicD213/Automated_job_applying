@@ -85,7 +85,7 @@ def passive_recaptcha_badge(driver, element):
     """, element))
 
 
-def challenge(driver, allow_passive_badge=False):
+def challenge(driver, allow_passive_badge=False, *, allow_password=False):
     # The relaxed check is used ONLY for assisted field entry, never submission.
     # Active challenges, password fields and ambiguous widgets still stop autofill.
     for element in driver.find_elements(By.CSS_SELECTOR,
@@ -93,6 +93,8 @@ def challenge(driver, allow_passive_badge=False):
         "iframe[src*='/recaptcha/api2/bframe'], iframe[src*='/recaptcha/enterprise/bframe'], "
         "input[type=password], [data-sitekey]"):
         if not element.is_displayed():
+            continue
+        if allow_password and element.tag_name.lower() == "input" and element.get_attribute("type") == "password":
             continue
         if allow_passive_badge and passive_recaptcha_badge(driver, element):
             continue

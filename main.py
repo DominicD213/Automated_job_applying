@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import time
 from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter, form_candidates, learn_current_answers
+from employer_accounts import account_scope, account_form, assist_account
 from collections import Counter
 from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
@@ -710,6 +711,7 @@ def review_employer(driver, db, job_id, options, job=None):
         print("  External applications require review; skipped.")
         return "skipped"
     key = identity(url)
+    scope = account_scope(url) if getattr(options, "accounts", False) else None
     print(f"  {platform(url)}: {url}", flush=True)
     print("  Verify the employer and job. Only select autofill on a genuine application page.")
     # Reserve the canonical employer key before any possible manual submission.
@@ -728,7 +730,16 @@ def review_employer(driver, db, job_id, options, job=None):
         driver.switch_to.default_content()
         current = driver.current_url
         print(f"  Current page: {current}")
-        answer = input("  [f] Autofill this step, [a] Submitted and confirmed, [s] Skip without submitting, [Enter] Unsure: ").strip().lower()
+        account_hint = ", [c] Account assistance" if scope else ""
+        if scope and account_scope(current) == scope and account_form(driver):
+            print("  Workday account form detected. Use c for registration or saved sign-in.", flush=True)
+        answer = input("  [f] Autofill this step" + account_hint + ", [a] Submitted and confirmed, [s] Skip without submitting, [Enter] Unsure: ").strip().lower()
+        if answer == "c" and scope:
+            try:
+                print("  " + assist_account(driver, scope, options.profile_data.get("email", "")), flush=True)
+            except (WebDriverException, OSError, ValueError) as exc:
+                print(f"  Account assistance stopped ({type(exc).__name__}); continue manually.", flush=True)
+            continue
         if answer == "f":
             # The applicant may have advanced in Chrome while the terminal was
             # waiting. Re-read the current page instead of using the old URL.
@@ -1146,6 +1157,7 @@ def main():
     parser.add_argument("--auto-apply", action="store_true", help="Batch discover and prepare employer applications; no submission unless explicitly enabled")
     parser.add_argument("--submit-approved", action="store_true", help="Opt in to final submission only on recognized complete employer forms")
     parser.add_argument("--answers", type=Path, help="Local JSON of exact question labels and user-approved answers")
+    parser.add_argument("--accounts", action="store_true", help="Enable approved Workday registration and saved sign-in assistance")
     parser.add_argument("--learn-answers", action="store_true", help="Ask for reusable answers and retain them locally with explicit approval; keep blocked applications open")
     parser.add_argument("--auto-limit", type=int, default=10, help="Maximum applications attempted in one autonomous run (1-25)")
     parser.add_argument("--auto-delay", type=float, default=5, help="Seconds between employer applications (minimum 3)")
@@ -1162,6 +1174,8 @@ def main():
     options = parser.parse_args()
     if not 0 <= options.retries <= 3:
         parser.error("--retries must be 0-3")
+    if options.accounts and (options.auto_apply or options.skip_incomplete or options.unattended):
+        parser.error("--accounts currently requires assisted employer review; omit --auto-apply, --skip-incomplete and --unattended")
     if options.learn_answers and (not (options.auto_apply or options.prefill_review) or options.skip_incomplete or options.unattended):
         parser.error("--learn-answers requires --auto-apply or --prefill-review and cannot be combined with strict skipping")
     if options.cover_letters and not (options.auto_apply or options.prefill_review):
