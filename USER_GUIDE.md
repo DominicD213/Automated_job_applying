@@ -329,3 +329,7 @@ Use `py main.py --search-check --keywords "Solutions Engineer" --location "North
 ### Complete the questions after initial prefill
 
 With --learn-answers, recognized ordinary required text and native select questions are prompted even if they are not reusable. Associated ARIA dropdown lists can display numbered choices. Only explicitly approved reusable answers are stored. Employer-specific answers are used once. Legal eligibility, consent, sensitive disclosures, searchable/ambiguous controls and unsupported widgets remain manual. A list of outstanding required fields is printed after prefill, rather than silently repeating a zero-field result. If the application is already submitted or under interview, do not submit a duplicate.
+
+### Avoid returning to the search tab after each job
+
+The runner collects job IDs from a LinkedIn search page, then processes the batch in one separate reusable application tab. When you skip or complete a job, only employer tabs opened by that job are closed; the runner continues with the next job in its worker tab. The original search tab is revisited once the batch ends. A new search page or keyword query still requires navigation. LinkedIn can independently refresh its own interface; this does not change its behavior or bypass site controls.

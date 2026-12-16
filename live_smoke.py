@@ -242,6 +242,25 @@ def main():
         assert driver.execute_script("return document.querySelector('#relocate').getAttribute('aria-valuetext')")=="No"
         assert remaining_required(driver,form)==["Are you legally authorized to work?*"]
         print("LOCAL BROWSER: native select and custom dropdown answered; sensitive question left manual.")
+        from main import application_batch, next_application
+        driver.get(buttons.as_uri())
+        search_handle = driver.current_window_handle
+        driver.execute_script("window.runnerSearchMarker = 'preserved';")
+        with application_batch(driver):
+            worker = driver.current_window_handle
+            assert worker != search_handle
+            for i in range(3):
+                with next_application(driver):
+                    assert driver.current_window_handle == worker
+                    driver.get("data:text/html,<h1>Mock job " + str(i) + "</h1>")
+                    driver.switch_to.new_window("tab")
+                    driver.get("data:text/html,<h1>Mock employer application</h1>")
+                assert driver.current_window_handle == worker
+                assert search_handle in driver.window_handles
+                assert len(driver.window_handles) == 2
+        assert driver.current_window_handle == search_handle
+        assert driver.execute_script("return window.runnerSearchMarker") == "preserved"
+        print("LOCAL BROWSER: three sequential jobs reused one worker; search document preserved across skips.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

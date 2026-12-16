@@ -427,6 +427,39 @@ def applied(driver):
     return False
 
 
+@contextmanager
+def application_batch(driver):
+    """Keep one working tab active for all jobs on a collected results page."""
+    with job_tab(driver):
+        yield
+
+
+@contextmanager
+def next_application(driver):
+    """Clean up only tabs opened by this job, keeping its reusable worker."""
+    worker = driver.current_window_handle
+    existing = set(driver.window_handles)
+    try:
+        yield
+    finally:
+        try:
+            for handle in set(driver.window_handles) - existing:
+                try:
+                    driver.switch_to.window(handle)
+                    driver.close()
+                except WebDriverException:
+                    print("  Could not close an employer tab; inspect Chrome.", flush=True)
+            remaining = driver.window_handles
+            if worker in remaining:
+                # Do not activate the LinkedIn results tab between jobs.
+                driver.switch_to.window(worker)
+            elif remaining:
+                # Never reuse the search tab as the application worker.
+                driver.switch_to.new_window("tab")
+        except WebDriverException:
+            pass
+
+
 def job_action(driver):
     if applied(driver):
         return "applied", None
@@ -1135,6 +1168,7 @@ def run(driver, db, options):
                 target = search_url(keywords, location, page, options.career_fit, remote, options.easy_apply_only)
                 print(f"  Loading results page {page + 1}/{options.pages}...", flush=True)
                 if not (reuse_first and same_search(driver.current_url, target)):
+                    print("  Navigating to a new search page (not a job refresh).", flush=True)
                     open_linkedin_search(driver, target)
                 reuse_first = False
                 page_ids = collect_page(driver)
@@ -1186,19 +1220,23 @@ def run(driver, db, options):
                             print(f"  Could not inspect {job_id}; retaining for review.", flush=True)
                     candidates.append((score, job_id))
                 print(f"  Eligible to open: {len(candidates)} | history: {recorded_count} | skipped: {skipped_count} | duplicate: {duplicate_count}", flush=True)
-                for _, job_id in sorted(candidates, key=lambda item: -item[0]):
-                    options.reporter.start(job_id, f"{LINKEDIN}/jobs/view/{job_id}/", "LinkedIn")
-                    print(f"LinkedIn job {job_id}", flush=True)
-                    with job_tab(driver):
-                        try:
-                            status = apply_job(driver, db, job_id, options)
-                        except WebDriverException as exc:
-                            print(f"  Browser error ({type(exc).__name__}): {exc.msg.splitlines()[0]}")
-                            stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-                            status = stored[0] if stored else "skipped"
-                    options.reporter.finish(job_id, status, skip_reason(db, job_id, status))
-                    print(f"  {status}", flush=True)
-                    counts[status] += 1
+                if not candidates:
+                    continue
+                print("  Keeping one application tab open for this batch.", flush=True)
+                with application_batch(driver):
+                    for _, job_id in sorted(candidates, key=lambda item: -item[0]):
+                        options.reporter.start(job_id, f"{LINKEDIN}/jobs/view/{job_id}/", "LinkedIn")
+                        print(f"LinkedIn job {job_id}", flush=True)
+                        with next_application(driver):
+                            try:
+                                status = apply_job(driver, db, job_id, options)
+                            except WebDriverException as exc:
+                                print(f"  Browser error ({type(exc).__name__}): {exc.msg.splitlines()[0]}")
+                                stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                                status = stored[0] if stored else "skipped"
+                        options.reporter.finish(job_id, status, skip_reason(db, job_id, status))
+                        print(f"  {status}", flush=True)
+                        counts[status] += 1
     finally:
         print("Results:", ", ".join(f"{n} {s}" for s, n in counts.items()) or "no jobs processed")
 

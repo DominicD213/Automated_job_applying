@@ -247,6 +247,28 @@ class StableRunnerTests(unittest.TestCase):
                 nav.assert_called_once()
                 apply.assert_not_called()
 
+    def test_skip_batch_uses_one_worker_and_one_search_load(self):
+        from main import run
+        from contextlib import nullcontext
+        target = "https://www.linkedin.com/jobs/search/?keywords=Engineer"
+        driver = Mock(current_url=target)
+        options = SimpleNamespace(keywords="Engineer", location="North Carolina", career_fit=False,
+                                  no_remote=True, easy_apply_only=False, pages=1, reporter=Mock())
+        with sqlite3.connect(":memory:") as db:
+            history(db)
+            with patch("main.sign_in", return_value=True), \
+                 patch("main.same_search", return_value=True), \
+                 patch("main.open_linkedin_search") as nav, \
+                 patch("main.collect_page", return_value=["10","11","12"]), \
+                 patch("main.application_batch", side_effect=lambda d:nullcontext()) as batch, \
+                 patch("main.next_application", side_effect=lambda d:nullcontext()) as step, \
+                 patch("main.apply_job", return_value="skipped") as apply:
+                run(driver, db, options)
+                batch.assert_called_once_with(driver)
+                self.assertEqual(step.call_count,3)
+                self.assertEqual([c.args[2] for c in apply.call_args_list],["10","11","12"])
+                nav.assert_not_called()
+
     def test_bad_listing_does_not_stop_board(self):
         data = {"jobs":[{}, {"title":"Solutions Engineer","location":{"name":"Raleigh, NC"},
                              "absolute_url":"https://job-boards.greenhouse.io/example/jobs/123"}]}
