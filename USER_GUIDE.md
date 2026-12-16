@@ -305,3 +305,7 @@ A standard invisible reCAPTCHA informational badge can coexist with an ordinary 
 ### Explicitly skipping a job
 
 At a PowerShell review prompt, type `s` (or `skip`) and press Enter. This records a manual skip locally, closes the runner-created application tabs on return to the search loop, and excludes recognized copies of the vacancy from later searches and future runs. `--retry-skipped` deliberately permits reconsidering these jobs. Automatic form failures are recorded separately. Skips recorded before this feature did not distinguish user choice from automatic failure, so those older entries remain eligible for review. No employer-side application is withdrawn or deleted.
+
+### Preventing repeated application reloads
+
+In assisted review, initial prefill and the `f` command inspect the current document only. They do not re-open Apply, refresh, navigate to another URL or advance the form. If an employer landing page has no application fields, click its Apply control yourself, then type `f` again. You can advance to subsequent steps in Chrome and request autofill there. The employer website may still update its own page after a field changes or a résumé is selected. Explicit skip closes the current runner-created application tabs and advances to a new job; it is not a refresh of the skipped job. Strict autonomous form discovery is separate.

@@ -125,13 +125,15 @@ class StableRunnerTests(unittest.TestCase):
                                   profile_data={"email": "test@example.test"}, approved_answers={})
         with sqlite3.connect(":memory:") as db:
             history(db)
-            with patch("main.locate_application", return_value=(form, "")), \
-                 patch("main.assisted_prefill") as fill, \
-                 patch("main.preview_required", return_value=["Work authorization"]), \
-                 patch("builtins.input", return_value="s") as prompt:
+            with patch("main.fill_open_employer_step") as fill, \
+                 patch("main.locate_application") as locate, \
+                 patch("builtins.input", side_effect=["f", "f", "s"]) as prompt:
                 self.assertEqual(review_employer(driver, db, "linkedin-123", options), "skipped")
-                fill.assert_called_once_with(driver, form, options, None)
-                prompt.assert_called_once()
+                self.assertEqual(fill.call_count, 3)
+                locate.assert_not_called()
+                driver.get.assert_not_called()
+                driver.refresh.assert_not_called()
+                self.assertEqual(prompt.call_count, 3)
 
     def test_assisted_prefill_keeps_unsupported_employer_open(self):
         url = "https://example.com/careers/123"
@@ -140,12 +142,44 @@ class StableRunnerTests(unittest.TestCase):
                                   profile_data={"email": "test@example.test"})
         with sqlite3.connect(":memory:") as db:
             history(db)
-            with patch("main.locate_application", return_value=(None, "Unsupported employer")), \
-                 patch("main.assisted_prefill") as fill, \
+            with patch("main.fill_open_employer_step", return_value=0) as fill, \
+                 patch("main.locate_application") as locate, \
                  patch("builtins.input", return_value="s") as prompt:
                 self.assertEqual(review_employer(driver, db, "linkedin-123", options), "skipped")
-                fill.assert_not_called()
+                fill.assert_called_once()
+                locate.assert_not_called()
                 prompt.assert_called_once()
+
+    def test_current_step_autofill_does_not_open_apply(self):
+        from main import fill_open_employer_step
+        url = "https://job-boards.greenhouse.io/example/jobs/123"
+        driver = Mock(current_url=url)
+        options = SimpleNamespace(profile_data={"email": "test@example.test"})
+        with patch("main.challenge", return_value=False), \
+             patch("main.form_candidates", return_value=[]), \
+             patch("main.fill_current_step", return_value=1) as fill, \
+             patch("main.employer_form") as employer, \
+             patch("main.click_apply") as click:
+            self.assertEqual(fill_open_employer_step(driver, options), 1)
+            fill.assert_called_once()
+            employer.assert_not_called()
+            click.assert_not_called()
+            driver.get.assert_not_called()
+            driver.refresh.assert_not_called()
+
+    def test_current_step_uses_existing_form(self):
+        from main import fill_open_employer_step
+        driver = Mock(current_url="https://job-boards.greenhouse.io/example/jobs/123")
+        options = SimpleNamespace(profile_data={"email": "test@example.test"})
+        form = Mock()
+        with patch("main.challenge", return_value=False), \
+             patch("main.form_candidates", return_value=[form]), \
+             patch("main.assisted_prefill", return_value=2) as fill, \
+             patch("main.locate_application") as locate:
+            self.assertEqual(fill_open_employer_step(driver, options), 2)
+            fill.assert_called_once_with(driver, form, options, None)
+            locate.assert_not_called()
+            driver.get.assert_not_called()
 
     def test_chrome_startup_uses_dedicated_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

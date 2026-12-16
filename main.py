@@ -12,7 +12,7 @@ import threading
 import sqlite3
 import sys
 import time
-from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter
+from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter, form_candidates
 from collections import Counter
 from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
@@ -387,7 +387,7 @@ def job_action(driver):
     return discover(driver, linkedin=True) or False
 
 
-def external_destination(driver, before, old_url):
+def external_destination(driver, before, old_url, clicked=None):
     new = [handle for handle in driver.window_handles if handle not in before]
     if new and driver.current_window_handle != new[-1]:
         driver.switch_to.window(new[-1])
@@ -396,9 +396,11 @@ def external_destination(driver, before, old_url):
         return url
     # LinkedIn sometimes puts its external link in a confirmation dialog.
     dialog = visible(driver, "[role=dialog]")
-    if dialog and url == old_url:
+    if dialog and url == old_url and (clicked is None or not clicked):
         link = action(dialog, {"continue", "continue to application", "apply on company website", "apply on employer website", "go to company website"}, "a[href], button, [role=button]")
         if link:
+            if clicked is not None:
+                clicked.append(True)
             link.click()
     return False
 
@@ -638,6 +640,37 @@ def assisted_prefill(driver, form, options, job=None):
     return count
 
 
+def fill_open_employer_step(driver, options, job=None):
+    """Autofill the current document only. Never discover/click Apply or navigate."""
+    current = driver.current_url
+    if not https_url(current) or linkedin_url(current) or not options.profile_data:
+        print("  Cannot autofill this page; finish manually.", flush=True)
+        return 0
+    if challenge(driver, allow_passive_badge=True):
+        print("  Complete any active verification yourself before autofill.", flush=True)
+        return 0
+    if workday_resume_step(current):
+        count, message = attach_resume_on_step(driver, options.profile_data)
+        print("  " + message, flush=True)
+        return count
+    # Recognize forms already present on this page without looking for an Apply
+    # button. The exact provider adapter previously navigated when it found none.
+    forms = form_candidates(driver)
+    if driver.current_url != current:
+        print("  The page changed; inspect the current step before autofill.", flush=True)
+        return 0
+    if len(forms) == 1:
+        return assisted_prefill(driver, forms[0], options, job)
+    if len(forms) > 1:
+        print("  Multiple forms found; complete the intended form manually.", flush=True)
+        return 0
+    count = fill_current_step(driver, options.profile_data)
+    print(f"  Filled {count} recognized field(s) on the current page.", flush=True)
+    if not count:
+        print("  No compatible fields on this page. Open or advance the application yourself in Chrome.", flush=True)
+    return count
+
+
 def review_employer(driver, db, job_id, options, job=None):
     """Keep an employer application in the browser until the user reports its outcome."""
     url = driver.current_url
@@ -686,19 +719,7 @@ def review_employer(driver, db, job_id, options, job=None):
     status = "unconfirmed"
     if getattr(options, "prefill_review", False) and options.profile_data:
         try:
-            if workday_resume_step(driver.current_url):
-                count, message = attach_resume_on_step(driver, options.profile_data)
-                print("  " + message, flush=True)
-                form, reason = None, "Review résumé upload and click Continue yourself"
-            else:
-                form, reason = locate_application(driver, url, wait, assisted=True)
-            if form is not None:
-                assisted_prefill(driver, form, options, job)
-                issues = preview_required(driver, form, options.profile_data)
-                if issues:
-                    print("  Manual review still needed: " + "; ".join(issues[:6]), flush=True)
-            else:
-                print("  " + reason + ". Application remains open for manual review.", flush=True)
+            fill_open_employer_step(driver, options, job)
         except (WebDriverException, OSError, ValueError) as exc:
             print(f"  Prefill stopped ({type(exc).__name__}); continue manually in Chrome.", flush=True)
     while True:
@@ -707,6 +728,9 @@ def review_employer(driver, db, job_id, options, job=None):
         print(f"  Current page: {current}")
         answer = input("  [f] Autofill this step, [a] Submitted and confirmed, [s] Skip without submitting, [Enter] Unsure: ").strip().lower()
         if answer == "f":
+            # The applicant may have advanced in Chrome while the terminal was
+            # waiting. Re-read the current page instead of using the old URL.
+            current = driver.current_url
             if not https_url(current) or linkedin_url(current) or not options.profile_data:
                 print("  Cannot autofill this page; finish manually.")
                 continue
@@ -714,40 +738,10 @@ def review_employer(driver, db, job_id, options, job=None):
                 print("  The page changed; verify the new page before autofill.")
                 continue
             try:
-                if challenge(driver, allow_passive_badge=True):
-                    print("  Active or unrecognized verification control detected. Complete verification yourself before autofill.")
-                    continue
-                if workday_resume_step(current):
-                    count, message = attach_resume_on_step(driver, options.profile_data)
-                    print("  " + message, flush=True)
-                    print("  Click Continue yourself after verifying the upload.", flush=True)
-                    continue
-                # On known Greenhouse/Lever sites, first try the original exact
-                # provider adapter. Never automatically click a final Submit.
-                site = provider(current)
-                if site and posting_id(current, site):
-                    try:
-                        actual_site, form = employer_form(driver)
-                        if form and actual_site == site:
-                            origin = driver.execute_script("return location.href")
-                            if provider(origin) == site and posting_id(origin, site) == posting_id(current, site):
-                                fill_form(form, site, options.profile_data)
-                    except TimeoutException:
-                        print("  Exact form not found; use the visible application step.")
-                driver.switch_to.default_content()
-                if driver.current_url != current:
-                    print("  Application opened. Verify its URL and select autofill again if needed.")
-                    continue
-                if challenge(driver, allow_passive_badge=True):
-                    print("  Active or unrecognized verification control detected. Complete verification yourself before autofill.")
-                    continue
-                count = fill_current_step(driver, options.profile_data)
-                print(f"  Filled {count} additional recognized field(s). Complete remaining questions yourself.")
-                if not count:
-                    print("  No compatible fields detected on this step. Use the visible browser controls rather than repeating f.", flush=True)
+                fill_open_employer_step(driver, options, job)
             except (WebDriverException, OSError, ValueError) as exc:
                 print(f"  Autofill stopped ({type(exc).__name__}); complete this step manually.")
-            print("  Navigate to the next step in Chrome, then select autofill again if needed.")
+            print("  Staying on this application. Advance manually in Chrome when ready.", flush=True)
             continue
         if answer not in {"a", "s", "skip", ""}:
             print("  Enter f, a, s (skip), or press Enter if unsure.", flush=True)
@@ -1035,7 +1029,8 @@ def apply_job(driver, db, job_id, options):
             return handoff(driver, db, job_id, "LinkedIn needs an extra application step", options.assist)
     else:
         try:
-            wait(driver, lambda b: external_destination(b, before, old_url), 12)
+            confirmation_clicked = []
+            wait(driver, lambda b: external_destination(b, before, old_url, confirmation_clicked), 12)
         except TimeoutException:
             return handoff(driver, db, job_id, "Open the employer application manually", options.assist)
         options.reporter.details(job_id, source="External / " + platform(driver.current_url))
