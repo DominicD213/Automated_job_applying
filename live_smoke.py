@@ -29,6 +29,8 @@ def main():
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
+    from navigation_debug import enable_performance_logging, NavigationDebug
+    enable_performance_logging(options)
     with webdriver.Chrome(options=options) as driver, tempfile.TemporaryDirectory() as tmp:
         driver.set_page_load_timeout(35)
         job = next(j for j in live if https_url(j.url))
@@ -261,6 +263,20 @@ def main():
         assert driver.current_window_handle == search_handle
         assert driver.execute_script("return window.runnerSearchMarker") == "preserved"
         print("LOCAL BROWSER: three sequential jobs reused one worker; search document preserved across skips.")
+        diagnostic = NavigationDebug(driver, folder / "navigation-test.log")
+        try:
+            driver.get(buttons.as_uri())
+            driver.refresh()
+            diagnostic.sample()
+            assert diagnostic.counters["COMMAND_refresh"] == 1
+            assert diagnostic.counters["CONFIRMED_RELOAD"] >= 1, diagnostic.counters
+            driver.get(buttons.as_uri())
+            diagnostic.sample()
+            assert diagnostic.counters["COMMAND_get"] == 2
+        finally:
+            diagnostic.finish()
+        assert "SUMMARY" in (folder / "navigation-test.log").read_text(encoding="utf-8")
+        print("LOCAL BROWSER: intentional navigation and actual reload counted separately.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

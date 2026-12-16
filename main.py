@@ -14,6 +14,7 @@ import sys
 import time
 from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter, form_candidates, learn_current_answers, remaining_required
 from employer_accounts import account_scope, account_form, assist_account
+from navigation_debug import NavigationDebug, enable_performance_logging, mark_navigation
 from collections import Counter
 from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
@@ -201,7 +202,7 @@ class StartupService(Service):
         print("ChromeDriver service ready; opening Chrome session...", flush=True)
 
 
-def chrome_options(profile):
+def chrome_options(profile, navigation_debug=False):
     chrome = webdriver.ChromeOptions()
     chrome.page_load_strategy = "eager"
     chrome.add_argument(f"--user-data-dir={profile}")
@@ -210,11 +211,13 @@ def chrome_options(profile):
     # This is the runner's dedicated profile, not the user's regular Chrome.
     # Avoid reopening old job tabs after an interrupted application run.
     chrome.add_experimental_option("prefs", {"session.restore_on_startup": 5})
+    if navigation_debug:
+        enable_performance_logging(chrome)
     return chrome
 
 
 @contextmanager
-def start_browser(profile, executable=None):
+def start_browser(profile, executable=None, navigation_debug=False):
     profile = Path(profile).expanduser().resolve()
     if executable is not None:
         executable = Path(executable).expanduser().resolve()
@@ -242,7 +245,7 @@ def start_browser(profile, executable=None):
     worker.start()
     try:
         try:
-            driver = webdriver.Chrome(options=chrome_options(profile), service=service)
+            driver = webdriver.Chrome(options=chrome_options(profile, navigation_debug), service=service)
         except WebDriverException as exc:
             raise RuntimeError(f"Chrome startup failed: {exc.msg.splitlines()[0] if exc.msg else type(exc).__name__}. "
                                f"Close any previous runner Chrome window and inspect {log_path}. "
@@ -251,11 +254,23 @@ def start_browser(profile, executable=None):
         done.set()
         worker.join()
     print(f"Chrome ready ({time.monotonic() - started:.1f}s).", flush=True)
+    diagnostic = None
     try:
+        if navigation_debug:
+            path = HOME / "navigation-debug.log"
+            try:
+                diagnostic = NavigationDebug(driver, path)
+                print(f"Navigation diagnostic log: {path}", flush=True)
+            except OSError:
+                print("Could not open navigation diagnostic log; continuing without it.", flush=True)
         driver.set_page_load_timeout(45)
         yield driver
     finally:
-        driver.quit()
+        try:
+            if diagnostic:
+                diagnostic.finish()
+        finally:
+            driver.quit()
 
 
 def open_linkedin_search(driver, url):
@@ -824,6 +839,7 @@ def review_employer(driver, db, job_id, options, job=None):
             except WebDriverException:
                 print("  Account page is still loading; inspect it in Chrome.", flush=True)
         answer = input("  [f] Autofill this step" + account_hint + ", [a] Submitted and confirmed, [s] Skip without submitting, [Enter] Unsure: ").strip().lower()
+        mark_navigation(driver, {"f":"AUTOFILL", "c":"ACCOUNT", "a":"REPORTED_SUBMITTED", "s":"SKIP", "skip":"SKIP", "":"UNSURE"}.get(answer, "OTHER_REVIEW_ACTION"))
         if answer == "c" and scope:
             try:
                 print("  " + assist_account(driver, scope, options.profile_data.get("email", "")), flush=True)
@@ -1227,6 +1243,7 @@ def run(driver, db, options):
                     for _, job_id in sorted(candidates, key=lambda item: -item[0]):
                         options.reporter.start(job_id, f"{LINKEDIN}/jobs/view/{job_id}/", "LinkedIn")
                         print(f"LinkedIn job {job_id}", flush=True)
+                        mark_navigation(driver, "LINKEDIN_JOB_START")
                         with next_application(driver):
                             try:
                                 status = apply_job(driver, db, job_id, options)
@@ -1235,6 +1252,7 @@ def run(driver, db, options):
                                 stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
                                 status = stored[0] if stored else "skipped"
                         options.reporter.finish(job_id, status, skip_reason(db, job_id, status))
+                        mark_navigation(driver, "LINKEDIN_JOB_END_" + ("SKIP" if status.startswith("skipped") else "OTHER"))
                         print(f"  {status}", flush=True)
                         counts[status] += 1
     finally:
@@ -1249,6 +1267,7 @@ def main():
     parser.add_argument("--profile", type=Path, help="Applicant JSON (default: ~/.job-applying/profile.json)")
     parser.add_argument("--setup", action="store_true", help="Create or update your local applicant profile")
     parser.add_argument("--browser-check", action="store_true", help="Test Chrome startup on a local page without opening job sites")
+    parser.add_argument("--navigation-debug", action="store_true", help="Log browser reloads, document loads, tab switches and errors without form data")
     parser.add_argument("--search-check", action="store_true", help="Read LinkedIn search result IDs only, ignoring history; no applications opened")
     parser.add_argument("--browser-profile", type=Path, help="Alternative dedicated Chrome user-data directory for diagnostics")
     parser.add_argument("--chrome-driver", type=Path, help="Optional matching local ChromeDriver executable; bypasses Selenium Manager")
@@ -1343,7 +1362,7 @@ def main():
         HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
         browser_profile = options.browser_profile or HOME / "chrome"
         if options.browser_check:
-            with start_browser(browser_profile, options.chrome_driver) as driver:
+            with start_browser(browser_profile, options.chrome_driver, options.navigation_debug) as driver:
                 started = time.monotonic()
                 driver.get("data:text/html,<title>Runner browser check</title><h1>Chrome is ready</h1>")
                 if driver.title != "Runner browser check":
@@ -1373,7 +1392,7 @@ def main():
                     raise ValueError("Run --setup before using --prefill-review.")
             options.reporter = RunReport(db, options.profile_data)
             try:
-                with start_browser(browser_profile, options.chrome_driver) as driver:
+                with start_browser(browser_profile, options.chrome_driver, options.navigation_debug) as driver:
                     if options.auto_apply:
                         run_autonomous(driver, db, options)
                         return
