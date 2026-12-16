@@ -50,15 +50,21 @@ def eligible_url(url, expected):
 # The browser returns structural metadata only. Page text is never executed as instructions.
 SCAN = """
 const root = arguments[0];
-const label = e => (Array.from(e.labels||[]).map(x=>x.innerText).join(' ') ||
-    e.getAttribute('aria-label') ||
-    (e.getAttribute('aria-labelledby')||'').split(/\\s+/).map(id=>document.getElementById(id)?.innerText||'').join(' ') ||
+const labelText = x => {
+    if (!x) return '';
+    const copy = x.cloneNode(true);
+    copy.querySelectorAll('input,select,textarea,button,[role=listbox],[role=option]').forEach(n=>n.remove());
+    return (copy.textContent || '').replace(/\\s+/g,' ').trim();
+};
+const label = e => (e.getAttribute('aria-label') ||
+    (e.getAttribute('aria-labelledby')||'').split(/\\s+/).map(id=>labelText(document.getElementById(id))).join(' ').trim() ||
+    Array.from(e.labels||[]).map(labelText).join(' ') ||
     '').trim();
 const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden' && !e.closest('[hidden],[aria-hidden=true],[inert]');
 const selected = e => {
   if(e.tagName==='SELECT') {
     const o=e.selectedOptions[0];
-    return o && o.value && !o.disabled && !/^select(?: an? option| one)?\\.?\\.\\.?$/i.test(o.text.trim()) ? o.text.trim() : '';
+    return o && o.value && !o.disabled && !/^(?:select|choose)(?: an? option| one)?[.\\u2026\\s]*$/i.test(o.text.trim()) ? o.text.trim() : '';
   }
   if(e.getAttribute('role')!=='combobox') return '';
   const control=e.closest('.select__control,[class*="-control"]');
@@ -67,7 +73,7 @@ const selected = e => {
 return Array.from(root.querySelectorAll('input,textarea,select,[role=combobox],[role=checkbox],[role=radio]')).filter(e=>
   !e.disabled && (visible(e)||e.type==='file') && !['hidden','submit','button','reset','image'].includes(e.type)
 ).map(e=>({element:e,label:label(e),kind:(e.tagName==='SELECT'?'select':e.tagName==='TEXTAREA'?'textarea':e.getAttribute('role')||e.type||'unknown'),
-  required:!!e.required || e.getAttribute('aria-required')==='true' || /\*\s*$/.test(label(e)), value:e.value||'', selected:selected(e), checked:!!e.checked,
+  required:!!e.required || e.getAttribute('aria-required')==='true' || /\\*\\s*$/.test(label(e)), value:e.value||'', selected:selected(e), checked:!!e.checked,
   readonly:!!e.readOnly, name:e.name||'', invalid:e.getAttribute('aria-invalid')==='true'||(e.willValidate&&!e.validity.valid)}));
 """
 
