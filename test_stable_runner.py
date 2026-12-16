@@ -229,6 +229,24 @@ class StableRunnerTests(unittest.TestCase):
         driver.execute_script.assert_called_once_with("window.stop()")
         self.assertEqual([c.args for c in driver.set_page_load_timeout.call_args_list], [(25,), (45,)])
 
+    def test_repeated_search_page_stops_pagination(self):
+        from main import run
+        target = "https://www.linkedin.com/jobs/search/?keywords=Engineer"
+        driver = Mock(current_url=target)
+        options = SimpleNamespace(keywords="Engineer", location="North Carolina", career_fit=False,
+                                  no_remote=True, easy_apply_only=False, pages=8, search_check=True)
+        with sqlite3.connect(":memory:") as db:
+            history(db)
+            with patch("main.sign_in", return_value=True), \
+                 patch("main.same_search", return_value=True), \
+                 patch("main.open_linkedin_search") as nav, \
+                 patch("main.collect_page", side_effect=[["10", "11"], ["11", "10"]]) as collect, \
+                 patch("main.apply_job") as apply:
+                run(driver, db, options)
+                self.assertEqual(collect.call_count, 2)
+                nav.assert_called_once()
+                apply.assert_not_called()
+
     def test_bad_listing_does_not_stop_board(self):
         data = {"jobs":[{}, {"title":"Solutions Engineer","location":{"name":"Raleigh, NC"},
                              "absolute_url":"https://job-boards.greenhouse.io/example/jobs/123"}]}

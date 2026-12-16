@@ -202,6 +202,25 @@ def main():
         assert "not yet confirmed" in msg, msg
         assert driver.execute_script("return document.body.dataset.created")=="yes"
         print("LOCAL BROWSER: registration form, disabled-to-enabled button, and mock credential vault verified.")
+        from main import SCAN_CARDS, collect_page
+        buttons.write_text("""<!doctype html><html><body>
+        <div class="scaffold-layout__list"><article data-job-id="111">Early card</article></div>
+        <section class="jobs-search-results-list" id="results"></section>
+        <div class="scaffold-layout__detail"><a href="/jobs/view/999/">Detail-only link</a></div>
+        <script>
+        setTimeout(()=>{document.querySelector('#results').innerHTML=
+          '<article data-entity-urn="urn:li:fsd_jobPosting:222">Second</article>'+
+          '<a href="/jobs/view/role-at-employer-333/">Third</a>'+
+          '<article data-job-posting-id="444">Fourth</article>';},900);
+        </script></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        # Local synthetic page with delayed results; no authenticated account required.
+        from unittest.mock import PropertyMock
+        with patch("main.linkedin_url", return_value=True), \
+             patch.object(type(driver),"current_url",new_callable=PropertyMock,return_value="https://www.linkedin.com/jobs/search/"):
+            ids = collect_page(driver)
+        assert set(ids)=={"111","222","333","444"}, ids
+        print("LOCAL BROWSER: delayed multi-container search results collected without detail-panel links.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

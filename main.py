@@ -301,47 +301,92 @@ def sign_in(driver, target):
 
 # Collect IDs, not WebElements. LinkedIn can replace cards as the results pane scrolls.
 SCAN_CARDS = """
-const pane = document.querySelector('.jobs-search-results-list, .scaffold-layout__list, .jobs-search__results-list') || document;
-const ids = new Set();
-for (const card of pane.querySelectorAll('[data-occludable-job-id], [data-job-id], a[href*="/jobs/view/"]')) {
-    const href = card.getAttribute('href') || '';
-    const match = href.match(/\\/jobs\\/view\\/(?:[^/?#]*-)?(\\d+)(?:[/?#]|$)/);
-    const id = card.getAttribute('data-occludable-job-id') || card.getAttribute('data-job-id') || (match && match[1]);
-    if (id && /^\\d+$/.test(id)) ids.add(id);
+const listSelector = '.jobs-search-results-list, .scaffold-layout__list, .jobs-search__results-list, .jobs-search-results-list__list, [data-view-name="job-search-results"]';
+const cardSelector = '[data-occludable-job-id], [data-job-id], [data-job-posting-id], [data-entity-urn], [data-view-tracking-scope], a[href*="/jobs/view/"]';
+const excluded = '.jobs-similar-jobs, .jobs-recommended-jobs, .jobs-search__job-details, .scaffold-layout__detail, nav, footer, [hidden], [aria-hidden=true]';
+function scan(root) {
+    const ids = new Set();
+    for (const card of root.querySelectorAll(cardSelector)) {
+        if (card.closest(excluded)) continue;
+        const href = card.getAttribute('href') || '';
+        const match = href.match(/\\/jobs\\/view\\/(?:[^/?#]*-)?(\\d+)(?:[/?#]|$)/);
+        const values = [card.getAttribute('data-occludable-job-id'), card.getAttribute('data-job-id'),
+            card.getAttribute('data-job-posting-id'), card.getAttribute('data-entity-urn'), match && match[1]];
+        for (const raw of values) {
+            const id = (raw || '').match(/^(?:urn:li:(?:fsd_jobPosting|jobPosting):)?(\\d+)$/);
+            if (id) { ids.add(id[1]); break; }
+        }
+    }
+    return ids;
 }
+const ids = new Set();
+// Scan all relevant result containers, not just the first matching element.
+for (const root of document.querySelectorAll(listSelector)) {
+    for (const id of scan(root)) ids.add(id);
+}
+// Some layouts do not use a known list container. Only consider job IDs
+// outside the recognized detail, recommendation and navigation regions.
+if (!ids.size) for (const id of scan(document)) ids.add(id);
 return [...ids];
 """
 SCROLL_RESULTS = """
-const anchor = document.querySelector('[data-occludable-job-id], [data-job-id], a[href*="/jobs/view/"]');
-for (let el = anchor && anchor.parentElement; el; el = el.parentElement) {
-    if (el.scrollHeight <= el.clientHeight + 2 || !/(auto|scroll)/.test(getComputedStyle(el).overflowY)) continue;
+const roots = [...document.querySelectorAll('.jobs-search-results-list, .scaffold-layout__list, .jobs-search__results-list, .jobs-search-results-list__list, [data-view-name="job-search-results"]')];
+const candidates = new Set();
+for (const root of roots) {
+    candidates.add(root);
+    for (const el of root.querySelectorAll('*')) {
+        if (el.scrollHeight > el.clientHeight + 2) candidates.add(el);
+    }
+    for (let el = root.parentElement; el && el !== document.body; el = el.parentElement) candidates.add(el);
+}
+for (const anchor of document.querySelectorAll('[data-occludable-job-id], [data-job-id], [data-job-posting-id], a[href*="/jobs/view/"]')) {
+    if (anchor.closest('.jobs-search__job-details, .scaffold-layout__detail, .jobs-similar-jobs, .jobs-recommended-jobs')) continue;
+    for (let el = anchor.parentElement; el && el !== document.body; el = el.parentElement) candidates.add(el);
+}
+for (const el of candidates) {
+    if (!el.getClientRects().length || el.scrollHeight <= el.clientHeight + 2 || !/(auto|scroll)/.test(getComputedStyle(el).overflowY)) continue;
+    if (!el.querySelector('[data-occludable-job-id], [data-job-id], [data-job-posting-id], [data-entity-urn], a[href*="/jobs/view/"]')) continue;
     const old = el.scrollTop;
     el.scrollTop += Math.max(1, el.clientHeight * 0.85);
-    return Math.abs(el.scrollTop - old) > 1;
+    if (Math.abs(el.scrollTop - old) > 1) return true;
 }
 return false;
 """
 
 
 def collect_page(driver):
+    ids = {}
+    started = time.monotonic()
+    last_change = started
     def loaded(browser):
-        ids = browser.execute_script(SCAN_CARDS)
-        if ids:
-            return ("jobs", ids)
-        if visible(browser, SEARCH_EMPTY):
-            return ("empty", [])
-        if not linkedin_url(browser.current_url) or "/jobs/search" not in urlsplit(browser.current_url).path:
+        nonlocal last_change
+        address = urlsplit(browser.current_url)
+        if not linkedin_url(browser.current_url) or "/jobs/search" not in address.path:
             raise RuntimeError("LinkedIn left the search page. Check your sign-in and run again.")
+        now = time.monotonic()
+        for job_id in browser.execute_script(SCAN_CARDS):
+            if job_id not in ids:
+                ids[job_id] = None
+                last_change = now
+        # A single early card is common while the results list hydrates.
+        # Wait at least 4s for a singleton, and until results stabilize.
+        if ids and (len(ids) >= 25 or
+                    (now - last_change >= 1.25 and (len(ids) > 1 or now - started >= 4))):
+            return True
+        if not ids and now - started >= 2 and visible(browser, SEARCH_EMPTY):
+            return True
         return False
-    _, initial = wait(driver, loaded, 15)
-    ids = dict.fromkeys(initial)
+    try:
+        wait(driver, loaded, 15)
+    except TimeoutException as exc:
+        if not ids:
+            raise RuntimeError("LinkedIn returned no recognizable job cards or empty-results notice. Inspect the browser; not refreshing this page.") from exc
     idle_scrolls = 0
     for _ in range(32):
         if not ids or len(ids) >= 25 or not driver.execute_script(SCROLL_RESULTS):
             break
-        # Wait briefly only when scrolling may have triggered lazy rendering.
         try:
-            new = wait(driver, lambda b: [i for i in b.execute_script(SCAN_CARDS) if i not in ids], 0.8)
+            new = wait(driver, lambda b: [i for i in b.execute_script(SCAN_CARDS) if i not in ids], 1.2)
             ids.update(dict.fromkeys(new))
             idle_scrolls = 0
         except TimeoutException:
@@ -1077,6 +1122,7 @@ def run(driver, db, options):
         reuse_first = sign_in(driver, first)
         for keywords, location, remote in searches:
             print(f"Search: {keywords} | {location or 'any location'}" + (" | remote" if remote else ""), flush=True)
+            page_signatures = set()
             for page in range(options.pages):
                 target = search_url(keywords, location, page, options.career_fit, remote, options.easy_apply_only)
                 print(f"  Loading results page {page + 1}/{options.pages}...", flush=True)
@@ -1086,19 +1132,35 @@ def run(driver, db, options):
                 page_ids = collect_page(driver)
                 print(f"  Found {len(page_ids)} listings.", flush=True)
                 if not page_ids:
+                    print("  No results; ending this search.", flush=True)
                     break
+                signature = frozenset(page_ids)
+                if signature in page_signatures:
+                    print("  LinkedIn returned the same job IDs again; stopping pagination for this search.", flush=True)
+                    break
+                page_signatures.add(signature)
+                if getattr(options, "search_check", False):
+                    print("  Search check: " + ", ".join(page_ids), flush=True)
+                    counts["discovered"] += len(signature - seen)
+                    seen.update(signature)
+                    continue
                 candidates = []
+                duplicate_count = recorded_count = skipped_count = 0
                 for job_id in page_ids:
                     if job_id in seen:
+                        duplicate_count += 1
                         continue
                     seen.add(job_id)
                     existing = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
                     if existing and existing[0] in LOCKED:
+                        recorded_count += 1
                         counts["previously recorded"] += 1
+                        print(f"  History excluded {job_id}: {existing[0]}", flush=True)
                         continue
                     if not getattr(options, "retry_skipped", False) and manually_skipped(db, job_id):
                         print(f"  Previously skipped by you: LinkedIn job {job_id}", flush=True)
                         counts["previously skipped"] += 1
+                        skipped_count += 1
                         continue
                     score = 0
                     if options.career_fit and getattr(options, "rank_first", False):
@@ -1115,6 +1177,7 @@ def run(driver, db, options):
                         except WebDriverException:
                             print(f"  Could not inspect {job_id}; retaining for review.", flush=True)
                     candidates.append((score, job_id))
+                print(f"  Eligible to open: {len(candidates)} | history: {recorded_count} | skipped: {skipped_count} | duplicate: {duplicate_count}", flush=True)
                 for _, job_id in sorted(candidates, key=lambda item: -item[0]):
                     options.reporter.start(job_id, f"{LINKEDIN}/jobs/view/{job_id}/", "LinkedIn")
                     print(f"LinkedIn job {job_id}", flush=True)
@@ -1140,6 +1203,7 @@ def main():
     parser.add_argument("--profile", type=Path, help="Applicant JSON (default: ~/.job-applying/profile.json)")
     parser.add_argument("--setup", action="store_true", help="Create or update your local applicant profile")
     parser.add_argument("--browser-check", action="store_true", help="Test Chrome startup on a local page without opening job sites")
+    parser.add_argument("--search-check", action="store_true", help="Read LinkedIn search result IDs only, ignoring history; no applications opened")
     parser.add_argument("--browser-profile", type=Path, help="Alternative dedicated Chrome user-data directory for diagnostics")
     parser.add_argument("--chrome-driver", type=Path, help="Optional matching local ChromeDriver executable; bypasses Selenium Manager")
     parser.add_argument("--history", action="store_true", help="List previously recorded applications and links")
@@ -1178,6 +1242,8 @@ def main():
     options = parser.parse_args()
     if not 0 <= options.retries <= 3:
         parser.error("--retries must be 0-3")
+    if options.search_check and (options.auto_apply or options.company_only or options.company_sites or options.board or options.apply_url or options.urls_file):
+        parser.error("--search-check is a LinkedIn-only, read-only diagnostic")
     if options.accounts and (options.auto_apply or options.skip_incomplete or options.unattended):
         parser.error("--accounts currently requires assisted employer review; omit --auto-apply, --skip-incomplete and --unattended")
     if options.learn_answers and (not (options.auto_apply or options.prefill_review) or options.skip_incomplete or options.unattended):
