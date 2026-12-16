@@ -45,7 +45,7 @@ The profile is saved locally at `%USERPROFILE%\.job-applying\profile.json`. Keep
 py main.py --career-fit --company-sites --pages 3 --review
 ```
 
-Searches configured employer boards first, then LinkedIn. Both LinkedIn Easy Apply and standard Apply are supported; neither receives a ranking preference. Review and submit applications yourself. Sign in through the Chrome window when requested.
+Searches LinkedIn first, then configured employer boards. Both LinkedIn Easy Apply and standard Apply are supported; neither receives a ranking preference. Review and submit applications yourself. Sign in through the Chrome window when requested.
 
 ### LinkedIn only, both application methods
 
@@ -277,3 +277,7 @@ See also [Stable runner](STABLE_RUNNER.md), [Autonomous mode](AUTONOMOUS.md) and
 ### Review mode with skip-incomplete
 
 When combining `--review --skip-incomplete`, recognized Greenhouse, Lever and Ashby external application forms are inspected before being skipped. The runner does not enter data during this inspection. If the visible required fields appear fillable from your profile, it opens the normal review prompt; select `f` to autofill. If required manual answers, a verification challenge or an unsupported form prevent inspection, the runner records a skip reason in history and the application report. This check covers only the visible step; later requirements may still need your input. Omit `--skip-incomplete` if you want to manually review unsupported employer forms or answer screening questions yourself.
+
+### Faster LinkedIn startup
+
+The runner opens the first LinkedIn job search directly, reuses the saved Chrome session, and prints progress for browser startup, sign-in, result pages and employer boards. By default it scores and filters each LinkedIn posting as it is opened for review rather than pre-opening every posting. Add `--rank-first` if you prefer to pre-rank all listings on a page at the cost of extra loading. If you need to complete verification, the runner still waits for your manual sign-in; it never bypasses verification. Combined LinkedIn and employer-board runs now start with LinkedIn.

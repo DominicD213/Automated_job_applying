@@ -170,7 +170,8 @@ def title_matches(title, keywords=None):
 def ranked_jobs(boards, options, fetch=None):
     seen = set()
     found = []
-    for board in boards:
+    for index, board in enumerate(boards, 1):
+        print(f"  Checking employer board {index}/{len(boards)}: {board}...", flush=True)
         try:
             for job in board_jobs(board, fetch):
                 if not title_matches(job.title, options.keywords):

@@ -5,7 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from company_sites import Job, board_jobs
 from cover_letters import make_letter, save_letter, resume_lines, is_letter_field
-from main import incomplete, history, review_employer, skip_reason
+from main import incomplete, history, review_employer, skip_reason, sign_in, same_search, open_linkedin_search
+from selenium.common.exceptions import TimeoutException
 from unittest.mock import patch, Mock
 from autonomous import ensure_queue
 
@@ -78,6 +79,23 @@ class StableRunnerTests(unittest.TestCase):
                 self.assertEqual(status, "skipped incomplete")
                 self.assertIn("Work authorization", skip_reason(db, "linkedin-123", status))
                 prompt.assert_not_called()
+
+    def test_saved_session_opens_search_once(self):
+        target = "https://www.linkedin.com/jobs/search/?keywords=Engineer&start=0"
+        driver = Mock(current_url=target)
+        driver.get_cookie.return_value = {"name": "li_at"}
+        self.assertTrue(sign_in(driver, target))
+        driver.get.assert_called_once_with(target)
+        self.assertTrue(same_search(target + "&tracking=example", target))
+        self.assertFalse(same_search(target.replace("start=0", "start=25"), target))
+
+    def test_search_timeout_restores_normal_timeout(self):
+        target = "https://www.linkedin.com/jobs/search/?keywords=Engineer"
+        driver = Mock(current_url=target)
+        driver.get.side_effect = TimeoutException()
+        open_linkedin_search(driver, target)
+        driver.execute_script.assert_called_once_with("window.stop()")
+        self.assertEqual([c.args for c in driver.set_page_load_timeout.call_args_list], [(25,), (45,)])
 
     def test_bad_listing_does_not_stop_board(self):
         data = {"jobs":[{}, {"title":"Solutions Engineer","location":{"name":"Raleigh, NC"},

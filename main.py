@@ -166,15 +166,45 @@ def reserve(db, job_id, url):
         return cursor.rowcount == 1
 
 
-def sign_in(driver):
-    driver.get(f"{LINKEDIN}/feed/")
+def open_linkedin_search(driver, url):
+    """Bound search navigation separately from slower employer form loads."""
+    driver.set_page_load_timeout(25)
+    try:
+        driver.get(url)
+    except TimeoutException:
+        print("  LinkedIn navigation timed out; checking whether the page is usable.", flush=True)
+        driver.execute_script("window.stop()")
+        if not linkedin_url(driver.current_url):
+            raise RuntimeError("LinkedIn could not load. Check your network and try again.")
+    finally:
+        driver.set_page_load_timeout(45)
+
+
+def same_search(current, target):
+    a, b = urlsplit(current), urlsplit(target)
+    actual, expected = parse_qs(a.query), parse_qs(b.query)
+    return (linkedin_url(current) and a.path.rstrip("/") == b.path.rstrip("/")
+            and all(actual.get(k) == v for k, v in expected.items()))
+
+
+def sign_in(driver, target):
+    started = time.monotonic()
+    print("Opening LinkedIn Jobs directly (reusing your saved Chrome session)...", flush=True)
+    open_linkedin_search(driver, target)
+
     def authenticated(browser):
         address = urlsplit(browser.current_url)
         return (linkedin_url(browser.current_url) and address.path.startswith(("/feed", "/jobs"))
                 and browser.get_cookie("li_at"))
+
     if not authenticated(driver):
-        print("Sign in to LinkedIn in the Chrome window. The session will be reused on later runs.", flush=True)
-        wait(driver, authenticated, 300)
+        print("Sign in or complete verification in Chrome. Waiting up to 5 minutes for you.", flush=True)
+        try:
+            WebDriverWait(driver, 300, poll_frequency=1).until(authenticated)
+        except TimeoutException as exc:
+            raise RuntimeError("LinkedIn sign-in was not confirmed within 5 minutes. Sign in and restart.") from exc
+    print(f"LinkedIn session ready ({time.monotonic() - started:.1f}s).", flush=True)
+    return same_search(driver.current_url, target)
 
 
 # Collect IDs, not WebElements. LinkedIn can replace cards as the results pane scrolls.
@@ -213,6 +243,7 @@ def collect_page(driver):
         return False
     _, initial = wait(driver, loaded, 15)
     ids = dict.fromkeys(initial)
+    idle_scrolls = 0
     for _ in range(32):
         if not ids or len(ids) >= 25 or not driver.execute_script(SCROLL_RESULTS):
             break
@@ -220,8 +251,11 @@ def collect_page(driver):
         try:
             new = wait(driver, lambda b: [i for i in b.execute_script(SCAN_CARDS) if i not in ids], 0.8)
             ids.update(dict.fromkeys(new))
+            idle_scrolls = 0
         except TimeoutException:
-            continue
+            idle_scrolls += 1
+            if idle_scrolls >= 4:
+                break
     return list(ids)
 
 
@@ -858,18 +892,24 @@ def apply_job(driver, db, job_id, options):
 
 
 def run(driver, db, options):
-    sign_in(driver)
     seen, counts = set(), Counter()
     try:
         queries = ([options.keywords] if options.keywords else QUERIES) if options.career_fit else [options.keywords or "Software Developer"]
         searches = [(q, options.location, False) for q in queries]
         if options.career_fit and not options.no_remote:
             searches += [(q, "United States", True) for q in queries]
+        first = search_url(*searches[0][:2], 0, options.career_fit, searches[0][2], options.easy_apply_only)
+        reuse_first = sign_in(driver, first)
         for keywords, location, remote in searches:
             print(f"Search: {keywords} | {location or 'any location'}" + (" | remote" if remote else ""), flush=True)
             for page in range(options.pages):
-                driver.get(search_url(keywords, location, page, options.career_fit, remote, options.easy_apply_only))
+                target = search_url(keywords, location, page, options.career_fit, remote, options.easy_apply_only)
+                print(f"  Loading results page {page + 1}/{options.pages}...", flush=True)
+                if not (reuse_first and same_search(driver.current_url, target)):
+                    open_linkedin_search(driver, target)
+                reuse_first = False
                 page_ids = collect_page(driver)
+                print(f"  Found {len(page_ids)} listings.", flush=True)
                 if not page_ids:
                     break
                 candidates = []
@@ -882,7 +922,8 @@ def run(driver, db, options):
                         counts["previously recorded"] += 1
                         continue
                     score = 0
-                    if options.career_fit:
+                    if options.career_fit and getattr(options, "rank_first", False):
+                        print(f"  Pre-ranking listing {job_id}...", flush=True)
                         try:
                             with job_tab(driver):
                                 driver.get(f"{LINKEDIN}/jobs/view/{job_id}/")
@@ -923,6 +964,7 @@ def main():
     parser.add_argument("--report", action="store_true", help="Regenerate the latest local application summary without opening Chrome")
     parser.add_argument("--easy-apply-only", action="store_true", help="Request LinkedIn Easy Apply listings and skip jobs without a confirmed Easy Apply button")
     parser.add_argument("--career-fit", action="store_true", help="Search high-paying customer-facing engineering jobs; always review before submission")
+    parser.add_argument("--rank-first", action="store_true", help="Pre-score all LinkedIn listings on each page before review; slower startup")
     parser.add_argument("--min-base", type=int, default=110000, help="Minimum annual base salary for career-fit (default: 110000)")
     parser.add_argument("--preferred-base", type=int, default=140000, help="Preferred annual base salary (default: 140000)")
     parser.add_argument("--target-comp", type=int, default=200000, help="Target annual total compensation or OTE (default: 200000)")
@@ -1016,15 +1058,19 @@ def main():
             chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
             options.reporter = RunReport(db, options.profile_data)
             try:
+                print("Starting Chrome with your saved application profile...", flush=True)
+                started = time.monotonic()
                 with webdriver.Chrome(options=chrome) as driver:
+                    print(f"Chrome ready ({time.monotonic() - started:.1f}s).", flush=True)
                     driver.set_page_load_timeout(45)
                     if options.auto_apply:
                         run_autonomous(driver, db, options)
                         return
-                    if employer_mode:
-                        run_company_sites(driver, db, options)
                     if not options.company_only and (options.company_sites or not (options.apply_url or options.urls_file)):
                         run(driver, db, options)
+                    if employer_mode:
+                        print("Starting direct employer-board discovery...", flush=True)
+                        run_company_sites(driver, db, options)
             finally:
                 options.reporter.close()
                 render_report(db, HOME / "reports", options.reporter.id)
