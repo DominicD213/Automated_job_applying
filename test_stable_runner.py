@@ -5,7 +5,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from company_sites import Job, board_jobs
 from cover_letters import make_letter, save_letter, resume_lines, is_letter_field
-from main import incomplete, history
+from main import incomplete, history, review_employer, skip_reason
+from unittest.mock import patch, Mock
 from autonomous import ensure_queue
 
 class StableRunnerTests(unittest.TestCase):
@@ -49,6 +50,34 @@ class StableRunnerTests(unittest.TestCase):
             from main import record
             record(db,"key","unconfirmed","https://example.com/job")
             self.assertEqual(incomplete(db,"key","https://example.com/job","Browser error",SimpleNamespace(skip_incomplete=True)),"unconfirmed")
+
+    def test_review_skip_checks_form_before_prompt(self):
+        url = "https://job-boards.greenhouse.io/example/jobs/123"
+        driver = Mock(current_url=url)
+        options = SimpleNamespace(skip_incomplete=True, assist=False, review=True, profile_data={"email": "test@example.test"})
+        with sqlite3.connect(":memory:") as db:
+            history(db)
+            with patch("main.locate_application", return_value=(Mock(), "")) as locate, \
+                 patch("main.preview_required", return_value=[]) as preview, \
+                 patch("builtins.input", return_value="s") as prompt:
+                self.assertEqual(review_employer(driver, db, "linkedin-123", options), "skipped")
+                locate.assert_called_once()
+                preview.assert_called_once()
+                prompt.assert_called_once()
+
+    def test_review_skip_records_missing_required_answer(self):
+        url = "https://job-boards.greenhouse.io/example/jobs/123"
+        driver = Mock(current_url=url)
+        options = SimpleNamespace(skip_incomplete=True, assist=False, review=True, profile_data={"email": "test@example.test"})
+        with sqlite3.connect(":memory:") as db:
+            history(db)
+            with patch("main.locate_application", return_value=(Mock(), "")), \
+                 patch("main.preview_required", return_value=["Work authorization"]), \
+                 patch("builtins.input") as prompt:
+                status = review_employer(driver, db, "linkedin-123", options)
+                self.assertEqual(status, "skipped incomplete")
+                self.assertIn("Work authorization", skip_reason(db, "linkedin-123", status))
+                prompt.assert_not_called()
 
     def test_bad_listing_does_not_stop_board(self):
         data = {"jobs":[{}, {"title":"Solutions Engineer","location":{"name":"Raleigh, NC"},

@@ -273,3 +273,7 @@ py -m unittest discover -v
 The GitHub Actions verification workflow runs regression tests, read-only public employer connectivity checks and controlled browser form tests. These do not submit real applications. Live authenticated LinkedIn behavior, actual employer-specific form completion, Windows browser compatibility and final real-world submissions require separate validation. Respect each site's restrictions on automated use.
 
 See also [Stable runner](STABLE_RUNNER.md), [Autonomous mode](AUTONOMOUS.md) and [Company sites](COMPANY_SITES.md).
+
+### Review mode with skip-incomplete
+
+When combining `--review --skip-incomplete`, recognized Greenhouse, Lever and Ashby external application forms are inspected before being skipped. The runner does not enter data during this inspection. If the visible required fields appear fillable from your profile, it opens the normal review prompt; select `f` to autofill. If required manual answers, a verification challenge or an unsupported form prevent inspection, the runner records a skip reason in history and the application report. This check covers only the visible step; later requirements may still need your input. Omit `--skip-incomplete` if you want to manually review unsupported employer forms or answer screening questions yourself.

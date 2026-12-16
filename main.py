@@ -10,7 +10,7 @@ import re
 import sqlite3
 import sys
 import time
-from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved
+from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required
 from collections import Counter
 from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
@@ -500,7 +500,26 @@ def review_employer(driver, db, job_id, options):
         if job_id != identity(url):
             record(db, job_id, previous_status, url)
         return "already recorded"
-    if not options.assist:
+    if options.skip_incomplete:
+        # Inspect the actual verified form before skipping. Do not type or upload
+        # anything until the applicant chooses autofill in review mode.
+        ensure_queue(db)
+        if not options.profile_data:
+            return incomplete(db, job_id, url, "Applicant profile missing; run --setup", options)
+        try:
+            form, reason = locate_application(driver, url, wait)
+            if form is None:
+                return incomplete(db, job_id, url, reason or "Application form not recognized", options)
+            issues = preview_required(driver, form, options.profile_data)
+        except WebDriverException as exc:
+            return incomplete(db, job_id, url, "Could not inspect employer form: " + type(exc).__name__, options)
+        if issues:
+            return incomplete(db, job_id, url, "Required manual answers: " + "; ".join(issues[:12]), options)
+        if not options.review:
+            return incomplete(db, job_id, url, "Recognized form requires review; rerun with --review", options)
+        print("  Current required fields look fillable. Review before entering data.", flush=True)
+        url = driver.current_url
+    elif not options.assist:
         print("  External applications require review; skipped.")
         return "skipped"
     key = identity(url)
@@ -584,6 +603,13 @@ def incomplete(db, key, url, reason, options):
     enqueue(db, key, url, reason)
     print("  Queued: " + reason, flush=True)
     return "needs review"
+
+
+def skip_reason(db, key, status):
+    if status != "skipped incomplete":
+        return ""
+    row = db.execute("SELECT reason FROM application_skips WHERE job_id=?", (key,)).fetchone()
+    return row[0] if row else ""
 
 
 def browser_alive(driver):
@@ -737,7 +763,7 @@ def run_company_sites(driver, db, options):
                 print(f"  Browser error ({type(exc).__name__}); job not confirmed.")
                 row = db.execute("SELECT status FROM jobs WHERE job_id=?", (key,)).fetchone()
                 status = row[0] if row else "skipped"
-        options.reporter.finish(key, status)
+        options.reporter.finish(key, status, skip_reason(db, key, status))
         counts[status] += 1
     print("Employer results:", ", ".join(f"{n} {status}" for status, n in counts.items()) or "no matching jobs")
 
@@ -774,15 +800,16 @@ def apply_job(driver, db, job_id, options):
     driver.get(url)
     posting = posting_details(driver, wait)
     details = public_posting_details(driver)
-    details["description"] = posting.description or details["description"]
-    details["company"] = posting.company or details["company"]
+    posting.description = details["description"] = posting.description or details["description"]
+    posting.company = details["company"] = posting.company or details["company"]
     options.reporter.details(job_id, header=posting.header, **details)
     if options.career_fit:
         decision = assess(posting, options)
         if decision.rejected:
             print("  Filtered: " + "; ".join(decision.rejected))
             return "filtered"
-        print(f"  Fit score {decision.score}: " + "; ".join(decision.notes))
+        rating = str(decision.score) if posting.description else "not assessed (description unavailable)"
+        print(f"  Fit score {rating}: " + "; ".join(decision.notes))
     try:
         site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=20, easy_only=options.easy_apply_only)
     except TimeoutException:
@@ -878,7 +905,7 @@ def run(driver, db, options):
                             print(f"  Browser error ({type(exc).__name__}): {exc.msg.splitlines()[0]}")
                             stored = db.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
                             status = stored[0] if stored else "skipped"
-                    options.reporter.finish(job_id, status)
+                    options.reporter.finish(job_id, status, skip_reason(db, job_id, status))
                     print(f"  {status}", flush=True)
                     counts[status] += 1
     finally:

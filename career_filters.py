@@ -122,13 +122,49 @@ def posting_details(driver, wait):
     const first = (selectors) => {
         for (const s of selectors) {
             const el = document.querySelector(s);
-            if (el && el.innerText.trim()) return el.innerText.trim();
+            if (el && (el.innerText || '').trim()) return el.innerText.trim();
         }
         return '';
     };
     const company = first(['.job-details-jobs-unified-top-card__company-name', '.jobs-unified-top-card__company-name']);
     const header = first(['.job-details-jobs-unified-top-card', '.jobs-unified-top-card']);
-    const description = first(['#job-details', '.jobs-description__content', '.jobs-description-content__text']);
+    let description = first(['#job-details', '.jobs-description__content', '.jobs-description-content__text',
+        '[data-testid="job-description"]', '[data-test-id="job-description"]', '[data-view-name="job-description"]',
+        '.show-more-less-html__markup', '.description__text']);
+    // New LinkedIn layouts may expose only a visible "About the job" heading.
+    if (!description) {
+        const heading = Array.from(document.querySelectorAll('h1,h2,h3,h4,[role=heading],strong'))
+            .find(e => (e.innerText || '').trim().toLowerCase() === 'about the job' && e.getClientRects().length);
+        if (heading) {
+            let node = heading;
+            for (let depth = 0; node && depth < 4; depth++, node = node.parentElement) {
+                if (!node.parentElement || node.parentElement.matches('body,html,main')) break;
+                const chunks = [];
+                for (let next = node.nextElementSibling; next; next = next.nextElementSibling) {
+                    const value = (next.innerText || '').trim();
+                    if (/^(?:similar jobs|recommended jobs|about the company|people you can reach out to|set alert)\\b/i.test(value)) break;
+                    if (value) chunks.push(value);
+                }
+                const candidate = chunks.join('\\n');
+                if (candidate.length >= 60) { description = candidate; break; }
+            }
+        }
+    }
+    if (!description) {
+        for (const el of document.querySelectorAll('script[type="application/ld+json"]')) {
+            try {
+                const raw = JSON.parse(el.textContent);
+                const list = Array.isArray(raw) ? raw : (raw['@graph'] || [raw]);
+                const job = list.find(x => x['@type'] === 'JobPosting' && typeof x.description === 'string');
+                if (job) {
+                    const parsed = new DOMParser().parseFromString(job.description, 'text/html');
+                    parsed.querySelectorAll('script,style').forEach(e => e.remove());
+                    description = (parsed.body.textContent || '').trim();
+                    if (description) break;
+                }
+            } catch {}
+        }
+    }
     return {company, header, description};
     """
     try:

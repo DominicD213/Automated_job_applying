@@ -7,7 +7,8 @@ from selenium import webdriver
 from selenium.webdriver.support.ui import WebDriverWait
 
 from company_sites import DEFAULT_BOARDS, board_jobs, https_url, fill_current_step
-from autonomous import form_candidates, fill_cover_letter, fields
+from autonomous import form_candidates, fill_cover_letter, fields, preview_required
+from career_filters import posting_details
 from company_sites import Job
 from apply_discovery import search_apply, click_apply, discover
 from selenium.webdriver.common.by import By
@@ -53,6 +54,10 @@ def main():
         </form></body></html>""", encoding="utf-8")
         driver.get(fixture.as_uri())
         profile = {"first_name":"Test","last_name":"Applicant","full_name":"Test Applicant","email":"test@example.test","phone":"5550100","resume":str(resume)}
+        form = form_candidates(driver)[0]
+        issues = preview_required(driver, form, profile)
+        assert set(issues) == {"Cover Letter", "Upload cover letter"}, issues
+        assert not any(row["value"] for row in fields(driver, form))
         assert fill_current_step(driver, profile) == 5
         form = form_candidates(driver)[0]
         test_job = Job("Solutions Engineer","Example","Raleigh","https://example.test/job/1","Networking and integration")
@@ -102,6 +107,16 @@ def main():
         click_apply(driver, control)
         assert driver.execute_script("return document.body.dataset.clicked") == "easy"
         print("LOCAL BROWSER: both Apply routes supported; control reliability determines selection.")
+        buttons.write_text("""<!doctype html><html><body><main><section>
+        <h2>About the job</h2><div>Build customer solutions and deliver technical integration.
+        Base salary: $140,000 to $180,000. Work with customers and engineering teams.</div>
+        <h2>About the company</h2><div>Not part of the job description.</div>
+        </section></main></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        posting = posting_details(driver, waiter)
+        assert "Base salary" in posting.description
+        assert "Not part of the job description" not in posting.description
+        print("LOCAL BROWSER: visible About the job heading fallback verified.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

@@ -151,8 +151,9 @@ def button(driver, form, labels):
             found.append(e)
     return found[0] if len(found) == 1 else None
 
-def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None):
-    """Returns (form, reason). No submission, no account creation, no guessed questions."""
+def locate_application(driver, url, wait):
+    """Find a verified employer application without entering applicant data."""
+
     key = identity(url)
     if not eligible_url(url, key) or not eligible_url(driver.current_url, key):
         return None, "Unsupported or redirected employer; manual review"
@@ -187,7 +188,45 @@ def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None
             return None, "Application form not recognized after Apply search"
     if len(forms) != 1 or not eligible_url(driver.current_url, key) or challenge(driver):
         return None, "Ambiguous form, redirect, or verification"
-    form = forms[0]
+    return forms[0], ""
+
+
+def preview_required(driver, form, profile):
+    """Read-only check of visible required fields against the contact mapper.
+
+    Unknown required answers stay manual. This is a current-step check, not a
+    promise that later steps, upload validation or final submission will work.
+    """
+    candidates = driver.execute_script(
+        FILL_SCRIPT.replace("document.querySelectorAll('input')", "arguments[0].querySelectorAll('input')"), form)
+    fillable = set()
+    used = set()
+    for key, element in candidates:
+        if key not in used and profile.get(key) and element.is_enabled():
+            fillable.add(element)
+            used.add(key)
+    issues = []
+    for row in fields(driver, form):
+        if not row["required"] or row["readonly"]:
+            continue
+        label = row["label"] or row["name"] or "unlabeled required field"
+        if sensitive(label):
+            issues.append(label)
+        elif row["kind"] in {"checkbox", "radio", "combobox"}:
+            issues.append(label)
+        elif row["element"] in fillable:
+            continue
+        elif not row["value"] or row["invalid"]:
+            issues.append(label)
+    return list(dict.fromkeys(issues))
+
+
+def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None):
+    """Returns (form, reason). No submission, no account creation, no guessed questions."""
+    key = identity(url)
+    form, reason = locate_application(driver, url, wait)
+    if form is None:
+        return None, reason
     # Reuse the existing conservative contact field mapper, only after recognizing a form.
     # Scope the contact mapper to the verified application form, not the entire site.
     used = set()
