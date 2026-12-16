@@ -309,3 +309,11 @@ At a PowerShell review prompt, type `s` (or `skip`) and press Enter. This record
 ### Preventing repeated application reloads
 
 In assisted review, initial prefill and the `f` command inspect the current document only. They do not re-open Apply, refresh, navigate to another URL or advance the form. If an employer landing page has no application fields, click its Apply control yourself, then type `f` again. You can advance to subsequent steps in Chrome and request autofill there. The employer website may still update its own page after a field changes or a résumé is selected. Explicit skip closes the current runner-created application tabs and advances to a new job; it is not a refresh of the skipped job. Strict autonomous form discovery is separate.
+
+### Learn reusable answers and keep incomplete applications open
+
+```powershell
+py main.py --career-fit --company-sites --location "North Carolina" --no-remote --pages 3 --review --prefill-review --learn-answers --cover-letters
+```
+
+For recognized reusable required fields (city, state, portfolio and similar), the runner can ask you for a truthful answer and ask whether it should remember it. Answers are stored locally in answers.json only when approved. Matching uses normalized exact labels; no guessed eligibility or legal answers. In autonomous mode `--auto-apply --learn-answers --cover-letters` opens blocked applications for manual completion rather than closing the tab. Do not combine with --skip-incomplete. Submission remains manual unless the existing explicit autonomous submission flag is used on a recognized complete form. Public live tests inspect forms without personal data or submission. Workday, custom controls and legal attestations may still require manual steps.

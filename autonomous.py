@@ -1,5 +1,7 @@
 """Bounded, profile-driven employer automation. No guessed answers or CAPTCHA bypass."""
 import json
+import os
+import tempfile
 import re
 import time
 from pathlib import Path
@@ -103,6 +105,70 @@ def fields(driver, form):
 def sensitive(label):
     # Never automate consent, legal attestations, signatures or demographic disclosures.
     return bool(re.search(r"\b(?:consent|certify|certification|attest|attestation|agree|agreement|signature|privacy|terms|acknowledge|acknowledgment|gender|race|ethnicity|disability|veteran|sex|sexual|religion|birth|social security|ssn|passport)\b", normalize(label)))
+
+# Exact labels and a narrow reusable-question list avoid guessing or saving attestations.
+REUSABLE_LABELS = {
+    "current city", "current location", "location city", "where are you currently located",
+    "what city do you currently live in", "what is your current city of residence",
+    "city", "state", "postal code", "zip code", "linkedin profile", "linkedin url",
+    "website", "personal website", "portfolio", "portfolio url", "preferred first name",
+}
+
+def reusable_question(label):
+    return normalize(label) in REUSABLE_LABELS and not sensitive(label)
+
+
+def save_approved_answer(path, answers, label, value):
+    key = normalize(label)
+    if not reusable_question(label) or not value.strip():
+        return False
+    updated = dict(answers)
+    updated[key] = value.strip()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     delete=False, prefix="answers-", suffix=".tmp") as handle:
+        temp = Path(handle.name)
+        json.dump(updated, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+    try:
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+    answers.update(updated)
+    return True
+
+
+def learn_current_answers(driver, form, answers, path):
+    """Ask for a reusable answer; persist only with the applicant's consent."""
+    from selenium.webdriver.support.ui import Select
+    count = 0
+    seen = set()
+    for row in fields(driver, form):
+        label = row["label"]
+        key = normalize(label)
+        if (key in seen or not reusable_question(label) or not row["required"] or
+                row["readonly"] or row["value"] or key in answers):
+            continue
+        if row["kind"] not in {"text", "textarea", "url", "select"}:
+            continue
+        seen.add(key)
+        print("  Question: " + label, flush=True)
+        if row["kind"] == "select":
+            choices = [o.text for o in Select(row["element"]).options
+                       if o.is_enabled() and o.get_attribute("value")]
+            print("  Choices: " + " | ".join(choices[:25]), flush=True)
+        value = input("  Answer (Enter to leave manual): ").strip()
+        if not value:
+            continue
+        if not fill_answers(driver, form, {key: value}):
+            print("  Could not enter that answer; complete it in Chrome.", flush=True)
+            continue
+        count += 1
+        if input("  Remember this answer locally for future applications? [y/N]: ").strip().lower() in {"y", "yes"}:
+            save_approved_answer(path, answers, label, value)
+    return count
+
 
 def fill_answers(driver, form, answers):
     from selenium.webdriver.support.ui import Select
@@ -248,7 +314,7 @@ def preview_required(driver, form, profile):
     return list(dict.fromkeys(issues))
 
 
-def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None):
+def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None, learn_path=None):
     """Returns (form, reason). No submission, no account creation, no guessed questions."""
     key = identity(url)
     form, reason = locate_application(driver, url, wait)
@@ -263,6 +329,8 @@ def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None
             el.send_keys(profile[field_key])
             used.add(field_key)
     fill_answers(driver, form, answers)
+    if learn_path is not None:
+        learn_current_answers(driver, form, answers, learn_path)
     if job is not None and letter_directory is not None:
         fill_cover_letter(driver, form, job, profile, letter_directory)
     if not eligible_url(driver.current_url, key) or challenge(driver):

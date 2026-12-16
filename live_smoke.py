@@ -37,6 +37,29 @@ def main():
         assert driver.current_url.startswith("https://")
         assert driver.execute_script("return document.body.innerText.length") > 100
         print("LIVE BROWSER:", urlsplit(driver.current_url).hostname, driver.title)
+        # Inspect actual employer forms using the runner's own DOM scanner.
+        # No typing, uploads, challenge interaction, or submit clicks on live pages.
+        from selenium.common.exceptions import WebDriverException, TimeoutException
+        from autonomous import challenge
+        inspected = 0
+        for target in (
+            "https://job-boards.greenhouse.io/andurilindustries/jobs/5309459007",
+            "https://job-boards.greenhouse.io/axon/jobs/8197205003",
+        ):
+            try:
+                driver.get(target)
+                forms = WebDriverWait(driver, 12).until(lambda d: form_candidates(d) or False)
+                if len(forms) != 1:
+                    print("LIVE FORM AMBIGUOUS:", target, len(forms))
+                    continue
+                rows = fields(driver, forms[0])
+                required = sum(bool(r["required"]) for r in rows)
+                print(f"LIVE FORM {target}: {len(rows)} fields, {required} required; verification={challenge(driver)}")
+                if rows:
+                    inspected += 1
+            except WebDriverException as exc:
+                print("LIVE FORM UNAVAILABLE:", target, type(exc).__name__)
+        print(f"LIVE FORM COVERAGE: {inspected}/2 target forms recognized, read-only")
         # Only use fictitious personal data on a local test form.
         folder = Path(tmp)
         resume = folder / "resume.txt"

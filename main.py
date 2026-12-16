@@ -12,7 +12,7 @@ import threading
 import sqlite3
 import sys
 import time
-from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter, form_candidates
+from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter, form_candidates, learn_current_answers
 from collections import Counter
 from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
@@ -632,6 +632,8 @@ def assisted_prefill(driver, form, options, job=None):
     """Fill only a verified current form; leave submission and attestations manual."""
     count = fill_current_step(driver, options.profile_data, root=form)
     count += fill_answers(driver, form, getattr(options, "approved_answers", {}))
+    if getattr(options, "learn_answers", False):
+        count += learn_current_answers(driver, form, options.approved_answers, options.answers or HOME / "answers.json")
     if getattr(options, "cover_letters", False) and job and job.description and options.profile_data.get("resume"):
         saved = fill_cover_letter(driver, form, job, options.profile_data, HOME / "cover_letters")
         if saved:
@@ -800,6 +802,7 @@ def run_autonomous(driver, db, options):
     """Batch discovery, preparation and optional submission on supported employer sites."""
     ensure_queue(db)
     answers = load_answers(options.answers or HOME / "answers.json")
+    options.approved_answers = answers
     required = ("first_name", "last_name", "email", "phone", "resume")
     if any(not options.profile_data.get(k) for k in required):
         raise ValueError("Run --setup and complete your applicant profile before --auto-apply.")
@@ -831,7 +834,8 @@ def run_autonomous(driver, db, options):
                     try:
                         driver.get(job.url)
                         form, reason = prepare(driver, job.url, options.profile_data, answers, wait,
-                                               job=job, letter_directory=HOME / "cover_letters" if options.cover_letters else None)
+                                               job=job, letter_directory=HOME / "cover_letters" if options.cover_letters else None,
+                                               learn_path=(options.answers or HOME / "answers.json") if options.learn_answers else None)
                         if not form and reason.startswith("Application form not recognized") and attempt < options.retries:
                             print(f"  Retrying slow application form ({attempt + 1}/{options.retries})", flush=True)
                             time.sleep(min(2 ** attempt, 5))
@@ -847,6 +851,12 @@ def run_autonomous(driver, db, options):
                         reason = "Could not prepare application: " + type(exc).__name__
                         break
                 if not form:
+                    if options.learn_answers:
+                        print("  " + (reason or "Form not recognized") + "; keeping application open for review.", flush=True)
+                        outcome = review_employer(driver, db, key, options, job)
+                        options.reporter.finish(key, outcome, reason or "Manual completion required")
+                        counts[outcome] += 1
+                        continue
                     outcome = incomplete(db, key, job.url, reason or "Form not recognized", options)
                     options.reporter.finish(key, outcome, reason or "Form not recognized")
                     counts[outcome] += 1
@@ -1136,6 +1146,7 @@ def main():
     parser.add_argument("--auto-apply", action="store_true", help="Batch discover and prepare employer applications; no submission unless explicitly enabled")
     parser.add_argument("--submit-approved", action="store_true", help="Opt in to final submission only on recognized complete employer forms")
     parser.add_argument("--answers", type=Path, help="Local JSON of exact question labels and user-approved answers")
+    parser.add_argument("--learn-answers", action="store_true", help="Ask for reusable answers and retain them locally with explicit approval; keep blocked applications open")
     parser.add_argument("--auto-limit", type=int, default=10, help="Maximum applications attempted in one autonomous run (1-25)")
     parser.add_argument("--auto-delay", type=float, default=5, help="Seconds between employer applications (minimum 3)")
     parser.add_argument("--review-queue", action="store_true", help="List unresolved employer applications and their URLs")
@@ -1151,6 +1162,8 @@ def main():
     options = parser.parse_args()
     if not 0 <= options.retries <= 3:
         parser.error("--retries must be 0-3")
+    if options.learn_answers and (not (options.auto_apply or options.prefill_review) or options.skip_incomplete or options.unattended):
+        parser.error("--learn-answers requires --auto-apply or --prefill-review and cannot be combined with strict skipping")
     if options.cover_letters and not (options.auto_apply or options.prefill_review):
         parser.error("--cover-letters requires --auto-apply or --prefill-review")
     if options.prefill_review and (options.auto_apply or options.unattended or options.skip_incomplete):

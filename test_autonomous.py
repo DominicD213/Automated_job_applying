@@ -22,6 +22,31 @@ class AutonomousTests(unittest.TestCase):
             p.write_text(json.dumps({"Years?": 3}))
             with self.assertRaises(ValueError):
                 load_answers(p)
+    def test_approved_answer_storage_and_reuse(self):
+        from autonomous import save_approved_answer, reusable_question
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "answers.json"
+            answers = {}
+            self.assertTrue(save_approved_answer(path, answers, "Current city*", "Raleigh"))
+            self.assertEqual(load_answers(path), {"current city": "Raleigh"})
+            self.assertFalse(save_approved_answer(path, answers, "I certify this application", "Yes"))
+            self.assertFalse(reusable_question("Why do you want to join this company?"))
+            self.assertEqual(load_answers(path), answers)
+
+    def test_learning_requires_consent(self):
+        from autonomous import learn_current_answers
+        from unittest.mock import patch
+        row = self.row(label="Current city", kind="text", value="")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "answers.json"
+            answers = {}
+            with patch("autonomous.fields", return_value=[row]), patch("autonomous.fill_answers", return_value=1), patch("builtins.input", side_effect=["Raleigh", "n"]):
+                self.assertEqual(learn_current_answers(None, None, answers, path), 1)
+                self.assertFalse(path.exists())
+            with patch("autonomous.fields", return_value=[row]), patch("autonomous.fill_answers", return_value=1), patch("builtins.input", side_effect=["Raleigh", "y"]):
+                self.assertEqual(learn_current_answers(None, None, answers, path), 1)
+                self.assertEqual(load_answers(path), {"current city": "Raleigh"})
+
     def test_identity(self):
         self.assertTrue(eligible_url("https://job-boards.greenhouse.io/example/jobs/123", "greenhouse:123"))
         self.assertFalse(eligible_url("https://job-boards.greenhouse.io/example/jobs/124", "greenhouse:123"))
