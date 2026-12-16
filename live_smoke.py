@@ -178,6 +178,30 @@ def main():
         driver.execute_script("document.querySelector('.grecaptcha-badge').className = 'other'")
         assert challenge(driver, allow_passive_badge=True), "Ambiguous widgets must still stop assisted prefill"
         print("LOCAL BROWSER: passive badge distinguished from visible verification; strict submission gate retained.")
+        from employer_accounts import ACCOUNT_SCAN, assist_account
+        from unittest.mock import patch, Mock
+        buttons.write_text("""<!doctype html><html><body>
+        <h2>Create Account</h2><form onsubmit="event.preventDefault();document.body.dataset.created='yes'">
+        <label>Email<input type=email required></label>
+        <label>Password<input type=password required></label>
+        <label>Verify password<input type=password required></label>
+        <button disabled>Create Account</button>
+        </form><script>
+        const form=document.querySelector('form');
+        form.addEventListener('input',()=>form.querySelector('button').disabled=
+          !Array.from(form.querySelectorAll('input')).every(e=>e.value));
+        </script></body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        assert driver.execute_script(ACCOUNT_SCAN)['enabled'] is False
+        saved = {}
+        vault = Mock()
+        vault.get_password.side_effect = lambda s,e:saved.get((s,e))
+        vault.set_password.side_effect = lambda s,e,p:saved.update({(s,e):p})
+        with patch("employer_accounts.account_scope", return_value="test-only"):
+            msg = assist_account(driver,"test-only","test@example.test",lambda:vault,Mock(side_effect=["y","CREATE"]))
+        assert "not yet confirmed" in msg, msg
+        assert driver.execute_script("return document.body.dataset.created")=="yes"
+        print("LOCAL BROWSER: registration form, disabled-to-enabled button, and mock credential vault verified.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

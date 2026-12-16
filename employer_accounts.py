@@ -51,7 +51,7 @@ const create = heads.some(e => norm(e.innerText)==='create account');
 const signin = heads.some(e => ['sign in','log in'].includes(norm(e.innerText)));
 if (create === signin) return null;
 const controls = [...document.querySelectorAll('button,input[type=submit],[role=button]')]
-    .filter(e => shown(e) && !e.disabled && e.getAttribute('aria-disabled')!=='true');
+    .filter(shown);
 const buttons = controls.filter(e => names(e).includes(create?'create account':'sign in'));
 if(buttons.length !== 1) return null;
 const root = buttons[0].closest('form,[role=dialog]') || document;
@@ -64,7 +64,8 @@ const other = inputs.filter(e => !emails.includes(e) && !passwords.includes(e) &
     !['checkbox','radio','hidden','submit','button','reset'].includes(e.type));
 if(other.length) return null;
 return {mode:create?'create':'signin', email:emails[0], passwords,
-    button:buttons[0], occupied:passwords.some(e=>!!e.value),
+    button:buttons[0], enabled:!buttons[0].disabled && buttons[0].getAttribute('aria-disabled')!=='true',
+    occupied:passwords.some(e=>!!e.value),
     email_value:emails[0].value||'',
     unchecked:inputs.some(e=>['checkbox','radio'].includes(e.type)&&!e.checked)};
 """
@@ -135,7 +136,8 @@ def assist_account(driver, expected_scope, email, vault_factory=windows_vault, a
     if driver.current_url != url or challenge(driver, allow_password=True):
         return "Verification or navigation detected. Finish registration manually."
     final = account_form(driver)
-    if not final or final["mode"]!="create" or not final["occupied"] or final["unchecked"]:
+    if (not final or final["mode"]!="create" or not final["occupied"] or final["unchecked"]
+            or not final["enabled"] or final["email_value"].strip().lower()!=email.strip().lower()):
         return "Registration form changed; finish manually."
     final["button"].click()
     return "Registration requested. Check Chrome for confirmation or an email verification step; creation is not yet confirmed."

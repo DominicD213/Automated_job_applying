@@ -19,11 +19,11 @@ class AccountTests(unittest.TestCase):
         self.assertTrue(any(x.isdigit() for x in a))
     def form(self):
         return dict(mode="create",email=Mock(),passwords=[Mock(),Mock()],
-                    button=Mock(),occupied=False,email_value="",unchecked=False)
+                    button=Mock(),enabled=True,occupied=False,email_value="",unchecked=False)
     def test_registration_requires_approval_and_uses_vault(self):
         driver=Mock(current_url=URL)
         form=self.form()
-        final=dict(form,occupied=True)
+        final=dict(form,occupied=True,email_value="test@example.test")
         vault=Mock()
         saved={}
         vault.get_password.side_effect=lambda s,e:saved.get((s,e))

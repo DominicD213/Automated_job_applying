@@ -731,8 +731,12 @@ def review_employer(driver, db, job_id, options, job=None):
         current = driver.current_url
         print(f"  Current page: {current}")
         account_hint = ", [c] Account assistance" if scope else ""
-        if scope and account_scope(current) == scope and account_form(driver):
-            print("  Workday account form detected. Use c for registration or saved sign-in.", flush=True)
+        if scope and account_scope(current) == scope:
+            try:
+                if account_form(driver):
+                    print("  Workday account form detected. Use c for registration or saved sign-in.", flush=True)
+            except WebDriverException:
+                print("  Account page is still loading; inspect it in Chrome.", flush=True)
         answer = input("  [f] Autofill this step" + account_hint + ", [a] Submitted and confirmed, [s] Skip without submitting, [Enter] Unsure: ").strip().lower()
         if answer == "c" and scope:
             try:
