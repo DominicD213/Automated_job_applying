@@ -66,9 +66,36 @@ def form_candidates(driver):
     return [f for f in forms if f.is_displayed() and f.find_elements(By.CSS_SELECTOR, "input[type=file]") and
             f.find_elements(By.CSS_SELECTOR, "input[type=email], input[autocomplete=email], input[name=email], input#email")]
 
-def challenge(driver):
-    return any(e.is_displayed() for e in driver.find_elements(By.CSS_SELECTOR,
-        "iframe[title*='captcha' i], iframe[title*='challenge' i], input[type=password], [data-sitekey]"))
+def passive_recaptcha_badge(driver, element):
+    # Recognize only the standard invisible reCAPTCHA informational badge.
+    # Never inspect a challenge's contents, interact with it, or change its DOM.
+    return bool(driver.execute_script("""
+        const el = arguments[0];
+        if (el.tagName !== 'IFRAME' || !el.closest('.grecaptcha-badge')) return false;
+        try {
+            const u = new URL(el.getAttribute('src'), document.baseURI);
+            return u.protocol === 'https:' &&
+                ['www.google.com','google.com','www.recaptcha.net','recaptcha.net'].includes(u.hostname) &&
+                ['/recaptcha/api2/anchor','/recaptcha/enterprise/anchor'].includes(u.pathname) &&
+                u.searchParams.get('size') === 'invisible' &&
+                !/challenge|checkbox/i.test(el.getAttribute('title') || '');
+        } catch { return false; }
+    """, element))
+
+
+def challenge(driver, allow_passive_badge=False):
+    # The relaxed check is used ONLY for assisted field entry, never submission.
+    # Active challenges, password fields and ambiguous widgets still stop autofill.
+    for element in driver.find_elements(By.CSS_SELECTOR,
+        "iframe[title*='captcha' i], iframe[title*='challenge' i], "
+        "iframe[src*='/recaptcha/api2/bframe'], iframe[src*='/recaptcha/enterprise/bframe'], "
+        "input[type=password], [data-sitekey]"):
+        if not element.is_displayed():
+            continue
+        if allow_passive_badge and passive_recaptcha_badge(driver, element):
+            continue
+        return True
+    return False
 
 def fields(driver, form):
     return driver.execute_script(SCAN, form)
@@ -151,13 +178,13 @@ def button(driver, form, labels):
             found.append(e)
     return found[0] if len(found) == 1 else None
 
-def locate_application(driver, url, wait):
+def locate_application(driver, url, wait, *, assisted=False):
     """Find a verified employer application without entering applicant data."""
 
     key = identity(url)
     if not eligible_url(url, key) or not eligible_url(driver.current_url, key):
         return None, "Unsupported or redirected employer; manual review"
-    if challenge(driver):
+    if challenge(driver, allow_passive_badge=assisted):
         return None, "Login or verification required"
     # Known provider paths are navigated only on the same posting identity.
     current = driver.current_url
@@ -175,7 +202,7 @@ def locate_application(driver, url, wait):
     except TimeoutException:
         # A posting can hide its application behind an alternate Apply control.
         # Follow only a unique control on the same recognized employer posting.
-        if not eligible_url(driver.current_url, key) or challenge(driver):
+        if not eligible_url(driver.current_url, key) or challenge(driver, allow_passive_badge=assisted):
             return None, "Posting changed or verification required"
         try:
             _, control = search_apply(driver, wait, seconds=8)
@@ -186,7 +213,7 @@ def locate_application(driver, url, wait):
             forms = wait(driver, lambda d: form_candidates(d) or False, 10)
         except TimeoutException:
             return None, "Application form not recognized after Apply search"
-    if len(forms) != 1 or not eligible_url(driver.current_url, key) or challenge(driver):
+    if len(forms) != 1 or not eligible_url(driver.current_url, key) or challenge(driver, allow_passive_badge=assisted):
         return None, "Ambiguous form, redirect, or verification"
     return forms[0], ""
 

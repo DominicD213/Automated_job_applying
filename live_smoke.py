@@ -134,6 +134,27 @@ def main():
             assert attach_resume_on_step(driver, profile)[0] == 0
             assert driver.execute_script("return document.body.dataset.continued") is None
         print("LOCAL BROWSER: hidden Workday-style resume input filled; no Continue or Submit clicked.")
+        from autonomous import challenge
+        buttons.write_text("""<!doctype html><html><body>
+        <form><label>First name<input></label></form>
+        <div class="grecaptcha-badge"><iframe title="reCAPTCHA"
+        src="https://www.google.com/recaptcha/api2/anchor?size=invisible"
+        srcdoc="Informational badge" width="256" height="60"></iframe></div>
+        </body></html>""", encoding="utf-8")
+        driver.get(buttons.as_uri())
+        assert challenge(driver), "Strict autonomous gate must still detect the badge"
+        assert not challenge(driver, allow_passive_badge=True), "Passive badge should not block assisted contact fields"
+        assert fill_current_step(driver, profile) == 1
+        driver.execute_script("""
+            const e = document.createElement('iframe');
+            e.title = 'reCAPTCHA challenge'; e.srcdoc = 'Active verification';
+            document.body.appendChild(e);
+        """)
+        assert challenge(driver, allow_passive_badge=True), "Visible active challenge must still block assisted prefill"
+        driver.execute_script("document.querySelector('iframe[title*=challenge]').remove()")
+        driver.execute_script("document.querySelector('.grecaptcha-badge').className = 'other'")
+        assert challenge(driver, allow_passive_badge=True), "Ambiguous widgets must still stop assisted prefill"
+        print("LOCAL BROWSER: passive badge distinguished from visible verification; strict submission gate retained.")
     print("SMOKE TEST COMPLETE: no real application submitted")
 
 if __name__ == "__main__":

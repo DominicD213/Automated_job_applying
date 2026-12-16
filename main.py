@@ -658,7 +658,7 @@ def review_employer(driver, db, job_id, options, job=None):
                 print("  " + message, flush=True)
                 form, reason = None, "Review résumé upload and click Continue yourself"
             else:
-                form, reason = locate_application(driver, url, wait)
+                form, reason = locate_application(driver, url, wait, assisted=True)
             if form is not None:
                 assisted_prefill(driver, form, options, job)
                 issues = preview_required(driver, form, options.profile_data)
@@ -681,8 +681,8 @@ def review_employer(driver, db, job_id, options, job=None):
                 print("  The page changed; verify the new page before autofill.")
                 continue
             try:
-                if verification(driver):
-                    print("  Complete verification yourself before autofill.")
+                if challenge(driver, allow_passive_badge=True):
+                    print("  Active or unrecognized verification control detected. Complete verification yourself before autofill.")
                     continue
                 if workday_resume_step(current):
                     count, message = attach_resume_on_step(driver, options.profile_data)
@@ -705,8 +705,8 @@ def review_employer(driver, db, job_id, options, job=None):
                 if driver.current_url != current:
                     print("  Application opened. Verify its URL and select autofill again if needed.")
                     continue
-                if verification(driver):
-                    print("  Complete verification yourself before autofill.")
+                if challenge(driver, allow_passive_badge=True):
+                    print("  Active or unrecognized verification control detected. Complete verification yourself before autofill.")
                     continue
                 count = fill_current_step(driver, options.profile_data)
                 print(f"  Filled {count} additional recognized field(s). Complete remaining questions yourself.")

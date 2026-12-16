@@ -297,3 +297,7 @@ Stop the current runner with Ctrl+C and close only its Chrome windows. Run `py m
 ### Workday résumé upload
 
 On recognized Workday `Autofill with Resume` pages, assisted mode and the `f` command can select your configured résumé in a uniquely identified file input, including a hidden input behind the drag-and-drop control. Review the attachment and any Workday parsing results yourself, then click Continue. If the upload control cannot be identified or the site needs manual interaction, select the file in Chrome. This does not automate all Workday steps or submit applications.
+
+### Greenhouse reCAPTCHA badge and assisted review
+
+A standard invisible reCAPTCHA informational badge can coexist with an ordinary application form. In assisted review only, the runner distinguishes that specific badge from an active or ambiguous verification control, so recognized fields can be entered normally. It does not interact with CAPTCHA controls, hide them, solve them, or automate submission through them. Complete any actual challenge yourself. The stricter autonomous verification and submission checks remain in effect.
