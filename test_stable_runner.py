@@ -80,6 +80,36 @@ class StableRunnerTests(unittest.TestCase):
                 self.assertIn("Work authorization", skip_reason(db, "linkedin-123", status))
                 prompt.assert_not_called()
 
+    def test_assisted_prefill_leaves_incomplete_form_open(self):
+        url = "https://job-boards.greenhouse.io/example/jobs/123"
+        driver = Mock(current_url=url)
+        form = Mock()
+        options = SimpleNamespace(skip_incomplete=False, assist=True, review=True, prefill_review=True,
+                                  profile_data={"email": "test@example.test"}, approved_answers={})
+        with sqlite3.connect(":memory:") as db:
+            history(db)
+            with patch("main.locate_application", return_value=(form, "")), \
+                 patch("main.assisted_prefill") as fill, \
+                 patch("main.preview_required", return_value=["Work authorization"]), \
+                 patch("builtins.input", return_value="s") as prompt:
+                self.assertEqual(review_employer(driver, db, "linkedin-123", options), "skipped")
+                fill.assert_called_once_with(driver, form, options, None)
+                prompt.assert_called_once()
+
+    def test_assisted_prefill_keeps_unsupported_employer_open(self):
+        url = "https://example.com/careers/123"
+        driver = Mock(current_url=url)
+        options = SimpleNamespace(skip_incomplete=False, assist=True, review=True, prefill_review=True,
+                                  profile_data={"email": "test@example.test"})
+        with sqlite3.connect(":memory:") as db:
+            history(db)
+            with patch("main.locate_application", return_value=(None, "Unsupported employer")), \
+                 patch("main.assisted_prefill") as fill, \
+                 patch("builtins.input", return_value="s") as prompt:
+                self.assertEqual(review_employer(driver, db, "linkedin-123", options), "skipped")
+                fill.assert_not_called()
+                prompt.assert_called_once()
+
     def test_saved_session_opens_search_once(self):
         target = "https://www.linkedin.com/jobs/search/?keywords=Engineer&start=0"
         driver = Mock(current_url=target)

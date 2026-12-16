@@ -212,10 +212,10 @@ def preview_required(driver, form, profile):
         label = row["label"] or row["name"] or "unlabeled required field"
         if sensitive(label):
             issues.append(label)
-        elif row["kind"] in {"checkbox", "radio", "combobox"}:
-            issues.append(label)
         elif row["element"] in fillable:
             continue
+        elif row["kind"] in {"checkbox", "radio", "combobox"}:
+            issues.append(label)
         elif not row["value"] or row["invalid"]:
             issues.append(label)
     return list(dict.fromkeys(issues))

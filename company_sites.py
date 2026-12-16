@@ -214,7 +214,7 @@ for (const el of document.querySelectorAll('input')) {
     el.getAttribute('aria-label'), (el.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ')];
   const context = norm(label.join(' '));
   if (/\\b(password|confirm|reference|referral|employer|manager|recruiter|emergency|alternate|secondary|signature|supervisor|guardian)\\b/.test(context)) continue;
-  const explicit = label.filter(Boolean).map(norm);
+  const explicit = label.map(norm).filter(Boolean);
   let key = explicit.map(x => allowed[x]).find(Boolean);
   // Do not override an explicit unrecognized question using a generic field ID.
   if (!key && !explicit.length) {
@@ -227,10 +227,13 @@ for (const el of document.querySelectorAll('input')) {
 return found;
 """
 
-def fill_current_step(driver, profile):
+def fill_current_step(driver, profile, root=None):
     count = 0
     used = set()
-    for key, element in driver.execute_script(FILL_SCRIPT):
+    script = FILL_SCRIPT if root is None else FILL_SCRIPT.replace(
+        "document.querySelectorAll('input')", "arguments[0].querySelectorAll('input')")
+    candidates = driver.execute_script(script) if root is None else driver.execute_script(script, root)
+    for key, element in candidates:
         if key in used or not profile.get(key):
             continue
         if not element.is_enabled() or element.get_property("value"):

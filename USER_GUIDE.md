@@ -63,7 +63,7 @@ py main.py --career-fit --company-only --review
 
 No LinkedIn login is needed. The default boards are Axon, Verkada, Palantir, Bandwidth and PagerDuty. Other Greenhouse, Lever and Ashby boards can be configured using repeatable `--board` arguments.
 
-**Important:** Do not add `--skip-incomplete` to assisted company-site commands if you want to complete external forms. The flag disables manual handoffs, so the current assisted employer workflow skips those forms. Use autonomous mode for automatic preparation with skip behavior.
+**Important:** Omit `--skip-incomplete` to keep applications with required manual answers or unsupported employer forms open. For faster assisted review use `--prefill-review`; it fills recognized fields on verified forms and pauses for you. Use autonomous mode for automatic preparation with strict skip behavior.
 
 ### Easy Apply only (optional)
 
@@ -281,3 +281,11 @@ When combining `--review --skip-incomplete`, recognized Greenhouse, Lever and As
 ### Faster LinkedIn startup
 
 The runner opens the first LinkedIn job search directly, reuses the saved Chrome session, and prints progress for browser startup, sign-in, result pages and employer boards. By default it scores and filters each LinkedIn posting as it is opened for review rather than pre-opening every posting. Add `--rank-first` if you prefer to pre-rank all listings on a page at the cost of extra loading. If you need to complete verification, the runner still waits for your manual sign-in; it never bypasses verification. Combined LinkedIn and employer-board runs now start with LinkedIn.
+
+### Assisted prefill (recommended when strict skipping produces zero applications)
+
+```powershell
+py main.py --career-fit --company-sites --location "North Carolina" --no-remote --pages 3 --review --prefill-review --cover-letters
+```
+
+This fills recognized contact fields, résumé uploads and compatible saved exact-label answers on verified employer forms before pausing. It also prefills recognized LinkedIn Easy Apply fields and keeps unsupported external applications open for manual completion. Optional cover letters are generated for recognized external forms when job-description and résumé evidence are available. It does not click final Submit. Complete remaining fields and any legal attestations yourself, submit in Chrome, then enter `a` after confirming the receipt. Enter `s` only to skip without submitting, or Enter for an uncertain outcome. Do not combine this mode with strict `--skip-incomplete`. Previously skipped applications can be encountered again; submitted or unconfirmed applications stay protected.

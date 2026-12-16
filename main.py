@@ -10,7 +10,7 @@ import re
 import sqlite3
 import sys
 import time
-from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required
+from autonomous import load_answers, prepare, ensure_queue, enqueue, clear_queue, button as autonomous_button, SUBMIT_LABELS, eligible_url, challenge, fields as autonomous_fields, unresolved, locate_application, preview_required, fill_answers, fill_cover_letter
 from collections import Counter
 from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
@@ -462,6 +462,12 @@ def complete_form(driver, db, job_id, site, form, options):
             return handoff(driver, db, job_id, "The employer redirected the form", options.assist)
         fill_form(form, site, options.profile_data)
     for _ in range(12):
+        if (site == "Easy Apply" and getattr(options, "prefill_review", False)
+                and linkedin_url(driver.current_url) and not verification(driver)):
+            try:
+                assisted_prefill(driver, form, options)
+            except (WebDriverException, OSError, ValueError) as exc:
+                print(f"  Prefill stopped ({type(exc).__name__}); review the form manually.")
         field = missing(driver, form)
         final = action(form, SUBMIT)
         if site == "Lever" and not final:
@@ -523,7 +529,19 @@ def external_recorded(db, url):
     return False
 
 
-def review_employer(driver, db, job_id, options):
+def assisted_prefill(driver, form, options, job=None):
+    """Fill only a verified current form; leave submission and attestations manual."""
+    count = fill_current_step(driver, options.profile_data, root=form)
+    count += fill_answers(driver, form, getattr(options, "approved_answers", {}))
+    if getattr(options, "cover_letters", False) and job and job.description and options.profile_data.get("resume"):
+        saved = fill_cover_letter(driver, form, job, options.profile_data, HOME / "cover_letters")
+        if saved:
+            print("  Job-specific cover letter prepared; review before submitting.", flush=True)
+    print(f"  Prefilled {count} recognized field(s). Review remaining questions in Chrome.", flush=True)
+    return count
+
+
+def review_employer(driver, db, job_id, options, job=None):
     """Keep an employer application in the browser until the user reports its outcome."""
     url = driver.current_url
     if not https_url(url) or linkedin_url(url):
@@ -566,6 +584,18 @@ def review_employer(driver, db, job_id, options):
         record(db, key, "skipped", url)
         return "already recorded"
     status = "unconfirmed"
+    if getattr(options, "prefill_review", False) and options.profile_data:
+        try:
+            form, reason = locate_application(driver, url, wait)
+            if form is not None:
+                assisted_prefill(driver, form, options, job)
+                issues = preview_required(driver, form, options.profile_data)
+                if issues:
+                    print("  Manual review still needed: " + "; ".join(issues[:6]), flush=True)
+            else:
+                print("  " + reason + ". Application remains open for manual review.", flush=True)
+        except (WebDriverException, OSError, ValueError) as exc:
+            print(f"  Prefill stopped ({type(exc).__name__}); continue manually in Chrome.", flush=True)
     while True:
         driver.switch_to.default_content()
         current = driver.current_url
@@ -792,13 +822,14 @@ def run_company_sites(driver, db, options):
                 if job is None:
                     details = public_posting_details(driver)
                     options.reporter.details(key, **details)
-                status = review_employer(driver, db, key, options)
+                status = review_employer(driver, db, key, options, job)
             except WebDriverException as exc:
                 print(f"  Browser error ({type(exc).__name__}); job not confirmed.")
                 row = db.execute("SELECT status FROM jobs WHERE job_id=?", (key,)).fetchone()
                 status = row[0] if row else "skipped"
         options.reporter.finish(key, status, skip_reason(db, key, status))
         counts[status] += 1
+        print(f"  Outcome: {status}", flush=True)
     print("Employer results:", ", ".join(f"{n} {status}" for status, n in counts.items()) or "no matching jobs")
 
 
@@ -885,7 +916,8 @@ def apply_job(driver, db, job_id, options):
         except TimeoutException:
             return handoff(driver, db, job_id, "Open the employer application manually", options.assist)
         options.reporter.details(job_id, source="External / " + platform(driver.current_url))
-        return review_employer(driver, db, job_id, options)
+        job = Job(details["title"], details["company"], details["location"], url, details["description"])
+        return review_employer(driver, db, job_id, options, job)
     options.reporter.details(job_id, source=site)
     print(f"  {site}")
     return complete_form(driver, db, job_id, site, form, options)
@@ -985,7 +1017,8 @@ def main():
     parser.add_argument("--skip-incomplete", action="store_true", help="Skip and record applications that cannot be completed rather than pausing or queuing them")
     parser.add_argument("--retry-skipped", action="store_true", help="Allow another attempt at previously skipped incomplete applications")
     parser.add_argument("--retries", type=int, default=2, help="Retries for transient errors before submission (0-3)")
-    parser.add_argument("--cover-letters", action="store_true", help="Generate and fill job-specific cover letters in autonomous mode")
+    parser.add_argument("--cover-letters", action="store_true", help="Generate and fill job-specific cover letters on recognized employer forms")
+    parser.add_argument("--prefill-review", action="store_true", help="Prefill recognized fields on verified forms, then leave the application open for manual review")
     parser.add_argument("--retry-queued", action="store_true", help="Reprocess unresolved forms after adding answers; never retries unconfirmed submissions")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
@@ -993,8 +1026,12 @@ def main():
     options = parser.parse_args()
     if not 0 <= options.retries <= 3:
         parser.error("--retries must be 0-3")
-    if (options.retry_skipped or options.cover_letters) and not options.auto_apply:
-        parser.error("--retry-skipped and --cover-letters require --auto-apply")
+    if options.retry_skipped and not options.auto_apply:
+        parser.error("--retry-skipped requires --auto-apply")
+    if options.cover_letters and not (options.auto_apply or options.prefill_review):
+        parser.error("--cover-letters requires --auto-apply or --prefill-review")
+    if options.prefill_review and (options.auto_apply or options.unattended or options.skip_incomplete):
+        parser.error("--prefill-review is assisted review; omit --auto-apply, --unattended and --skip-incomplete")
     if options.retry_queued and not options.auto_apply:
         parser.error("--retry-queued requires --auto-apply")
     if options.submit_approved and (not options.auto_apply or options.review):
@@ -1030,6 +1067,8 @@ def main():
             parser.error("Invalid career-fit salary or travel thresholds")
         options.review = True
         options.location = options.location or "North Carolina"
+    if options.prefill_review:
+        options.review = True
     profile_path = options.profile.expanduser().resolve() if options.profile else HOME / "profile.json"
     try:
         if options.setup:
@@ -1053,6 +1092,10 @@ def main():
                 return
             options.profile_data = read_profile(profile_path) if options.profile or profile_path.exists() else {}
             options.assist = not (options.unattended or options.skip_incomplete)
+            if options.prefill_review:
+                options.approved_answers = load_answers(options.answers or HOME / "answers.json")
+                if not options.profile_data:
+                    raise ValueError("Run --setup before using --prefill-review.")
             chrome = webdriver.ChromeOptions()
             chrome.page_load_strategy = "eager"
             chrome.add_argument(f"--user-data-dir={HOME / 'chrome'}")
