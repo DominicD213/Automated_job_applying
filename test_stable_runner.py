@@ -156,7 +156,7 @@ class StableRunnerTests(unittest.TestCase):
         driver = Mock(current_url=url)
         options = SimpleNamespace(profile_data={"email": "test@example.test"})
         with patch("main.challenge", return_value=False), \
-             patch("main.form_candidates", return_value=[]), \
+             patch("main.wait", side_effect=TimeoutException()), \
              patch("main.fill_current_step", return_value=1) as fill, \
              patch("main.employer_form") as employer, \
              patch("main.click_apply") as click:
@@ -170,6 +170,7 @@ class StableRunnerTests(unittest.TestCase):
     def test_current_step_uses_existing_form(self):
         from main import fill_open_employer_step
         driver = Mock(current_url="https://job-boards.greenhouse.io/example/jobs/123")
+        driver.find_elements.return_value = []
         options = SimpleNamespace(profile_data={"email": "test@example.test"})
         form = Mock()
         with patch("main.challenge", return_value=False), \
@@ -180,6 +181,62 @@ class StableRunnerTests(unittest.TestCase):
             fill.assert_called_once_with(driver, form, options, None)
             locate.assert_not_called()
             driver.get.assert_not_called()
+
+    def test_verification_appearing_during_load_stops_prefill(self):
+        from main import fill_open_employer_step
+        driver = Mock(current_url="https://job-boards.greenhouse.io/example/jobs/123")
+        options = SimpleNamespace(profile_data={"email": "test@example.test"})
+        with patch("main.challenge", side_effect=[False, True]), \
+             patch("main.wait", return_value=[Mock()]), \
+             patch("main.assisted_prefill") as fill, patch("main.fill_current_step") as fallback:
+            self.assertEqual(fill_open_employer_step(driver, options), 0)
+            fill.assert_not_called()
+            fallback.assert_not_called()
+
+    def test_replaced_form_must_settle_before_any_input(self):
+        from main import wait_for_review_forms
+        from selenium.common.exceptions import StaleElementReferenceException
+        first, final = Mock(), Mock()
+        with patch("main.review_forms", side_effect=[[first], StaleElementReferenceException(), [final], [final]]):
+            self.assertEqual(wait_for_review_forms(Mock()), [final])
+
+    def test_unstable_form_does_not_fall_back_to_whole_page(self):
+        from main import fill_open_employer_step
+        driver = Mock(current_url="https://job-boards.greenhouse.io/example/jobs/123")
+        options = SimpleNamespace(profile_data={"email": "test@example.test"})
+        def timeout(browser, check, seconds):
+            self.assertFalse(check(browser))
+            raise TimeoutException()
+        with patch("main.challenge", return_value=False), patch("main.review_forms", return_value=[Mock()]), \
+             patch("main.wait", side_effect=timeout), patch("main.fill_current_step") as fallback:
+            self.assertEqual(fill_open_employer_step(driver, options), 0)
+            fallback.assert_not_called()
+
+    def test_failed_letter_still_prompts_questions(self):
+        from main import assisted_prefill
+        options = SimpleNamespace(profile_data={"resume": "resume.docx"}, approved_answers={},
+                                  answers=None, cover_letters=True, learn_answers=True)
+        with patch("main.fill_current_step", return_value=2), \
+             patch("main.fill_answers", return_value=0), \
+             patch("main.fill_cover_letter", side_effect=ValueError("No evidence")), \
+             patch("main.learn_current_answers", return_value=1) as learn, \
+             patch("main.remaining_required", return_value=["Consent"]) as remaining:
+            self.assertEqual(assisted_prefill(Mock(), Mock(), options, Mock(description="Test")), 3)
+            learn.assert_called_once()
+            remaining.assert_called_once()
+
+    def test_contact_pass_reacquires_replaced_controls(self):
+        from company_sites import fill_current_step
+        first, replaced, current = Mock(), Mock(), Mock()
+        first.get_property.return_value = current.get_property.return_value = ""
+        driver = Mock()
+        driver.execute_script.side_effect = [
+            [("first_name", first), ("email", replaced)], [("email", current)], []]
+        profile = {"first_name": "Test", "email": "test@example.test"}
+        self.assertEqual(fill_current_step(driver, profile, root=Mock()), 2)
+        first.send_keys.assert_called_once_with("Test")
+        replaced.send_keys.assert_not_called()
+        current.send_keys.assert_called_once_with("test@example.test")
 
     def test_chrome_startup_uses_dedicated_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

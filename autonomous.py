@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from selenium.common.exceptions import TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 
-from company_sites import identity, platform, https_url, FILL_SCRIPT
+from company_sites import identity, platform, https_url, FILL_SCRIPT, UPLOAD_SCRIPT, fill_current_step
 from cover_letters import is_letter_field, make_letter, save_letter, resume_lines
 from apply_discovery import search_apply, click_apply
 
@@ -48,7 +48,7 @@ def eligible_url(url, expected):
     return bool(expected and expected.startswith(("greenhouse:", "lever:", "ashby:")) and https_url(url) and platform(url) in SUPPORTED and identity(url) == expected)
 
 # The browser returns structural metadata only. Page text is never executed as instructions.
-SCAN = """
+SCAN = UPLOAD_SCRIPT + """
 const root = arguments[0];
 const labelText = x => {
     if (!x) return '';
@@ -72,9 +72,14 @@ const selected = e => {
 };
 return Array.from(root.querySelectorAll('input,textarea,select,[role=combobox],[role=checkbox],[role=radio]')).filter(e=>
   !e.disabled && (visible(e)||e.type==='file') && !['hidden','submit','button','reset','image'].includes(e.type)
-).map(e=>({element:e,label:label(e),kind:(e.tagName==='SELECT'?'select':e.tagName==='TEXTAREA'?'textarea':e.getAttribute('role')||e.type||'unknown'),
-  required:!!e.required || e.getAttribute('aria-required')==='true' || /\\*\\s*$/.test(label(e)), value:e.value||'', selected:selected(e), checked:!!e.checked,
-  readonly:!!e.readOnly, name:e.name||'', invalid:e.getAttribute('aria-invalid')==='true'||(e.willValidate&&!e.validity.valid)}));
+).map(e=>{
+  const upload = e.type === 'file' && uploadInfo(e);
+  const text = upload ? upload.label : label(e);
+  return {element:e,label:text,kind:(e.tagName==='SELECT'?'select':e.tagName==='TEXTAREA'?'textarea':e.getAttribute('role')||e.type||'unknown'),
+    required:!!e.required || e.getAttribute('aria-required')==='true' || !!upload.required || /\\*\\s*$/.test(text),
+    value:e.value||'', selected:selected(e), checked:!!e.checked, attached:!!upload.attached,
+    readonly:!!e.readOnly, name:e.name||'', invalid:e.getAttribute('aria-invalid')==='true'||(e.willValidate&&!e.validity.valid)};
+});
 """
 
 def form_candidates(driver):
@@ -160,11 +165,13 @@ def manual_only_question(label):
     # The applicant must personally handle legal attestations, sensitive
     # disclosures, security/eligibility, and consent. Never reuse these answers.
     return sensitive(label) or bool(re.search(
-        r"\b(?:password|passcode|verification code|security clearance|export control|export controls|deemed export|citizenship|citizen|work authorization|authorized to work|sponsorship|immigration|visa|criminal|conviction|fugitive|prohibited possessor|contractual obligations|identity verification|authorization to work|age of|years of age|at least 18)\b",
+        r"\b(?:password|passcode|verification code|security clearance|cjis|export control|export controls|deemed export|citizenship|citizen|work authorization|authorized to work|sponsorship|immigration|visa|criminal|conviction|fugitive|prohibited possessor|contractual obligations|identity verification|authorization to work|age of|years of age|at least 18)\b",
         normalize(label)))
 
 
 def question_filled(row):
+    if row["kind"] == "file" and row.get("attached"):
+        return True
     if row["kind"] in {"select", "combobox"} and "selected" in row:
         return bool(row["selected"])
     if row["kind"] in {"checkbox", "radio"}:
@@ -218,7 +225,7 @@ def enter_combo_answer(driver, row, answer):
 def remaining_required(driver, form):
     missing = []
     for row in fields(driver, form):
-        if row["readonly"] or not row["required"]:
+        if not row["required"]:
             continue
         label = row["label"] or row["name"] or "Unlabeled required field"
         if not question_filled(row) or row["invalid"] or manual_only_question(label):
@@ -227,20 +234,35 @@ def remaining_required(driver, form):
     return list(dict.fromkeys(missing))
 
 
+def pending_questions(driver, form, approved=None):
+    """Re-query after each answer because another field can appear or be replaced."""
+    seen = set()
+    for _ in range(80):
+        for row in fields(driver, form):
+            key = normalize(row["label"])
+            if (not key or key in seen or manual_only_question(key)
+                    or row["readonly"] or question_filled(row)
+                    or row["kind"] not in {"text", "textarea", "url", "number", "tel", "email", "select", "combobox"}):
+                continue
+            if approved is None and not row["required"]:
+                continue
+            if approved is not None and (key not in approved or row["kind"] == "combobox"):
+                continue
+            seen.add(key)
+            yield row
+            break
+        else:
+            return
+
+
 def learn_current_answers(driver, form, answers, path):
     """Prompt for ordinary unanswered fields; save only approved reusable ones."""
     from selenium.webdriver.support.ui import Select
     from selenium.webdriver.common.keys import Keys
     count = 0
-    seen = set()
-    for row in fields(driver, form):
+    for row in pending_questions(driver, form):
         label = row["label"]
         key = normalize(label)
-        if (not key or key in seen or manual_only_question(label) or not row["required"]
-                or row["readonly"] or question_filled(row)
-                or row["kind"] not in {"text", "textarea", "url", "number", "tel", "email", "select", "combobox"}):
-            continue
-        seen.add(key)
         try:
             choices = []
             if row["kind"] == "select":
@@ -249,6 +271,7 @@ def learn_current_answers(driver, form, answers, path):
             elif row["kind"] == "combobox":
                 choices = [o["text"] for o in combo_choices(driver, row)]
                 if not choices:
+                    row["element"].send_keys(Keys.ESCAPE)
                     print("  Complete this searchable or unsupported dropdown in Chrome: " + label, flush=True)
                     continue
             if key in answers and reusable_question(label) and row["kind"] == "combobox":
@@ -270,6 +293,8 @@ def learn_current_answers(driver, form, answers, path):
             if choices:
                 value = choose_index(value, choices)
                 if value is None:
+                    if row["kind"] == "combobox":
+                        row["element"].send_keys(Keys.ESCAPE)
                     print("  Choice not recognized; complete this question in Chrome.", flush=True)
                     continue
             if row["kind"] == "combobox":
@@ -292,11 +317,11 @@ def learn_current_answers(driver, form, answers, path):
 
 def fill_answers(driver, form, answers):
     from selenium.webdriver.support.ui import Select
+    if not answers:
+        return 0
     used = 0
-    for row in fields(driver, form):
+    for row in pending_questions(driver, form, approved=answers):
         key = normalize(row["label"])
-        if not key or manual_only_question(key) or key not in answers or row["readonly"] or question_filled(row):
-            continue
         answer = answers[key]
         el, kind = row["element"], row["kind"]
         if kind in {"text", "textarea", "email", "tel", "url", "number"}:
@@ -311,7 +336,7 @@ def fill_answers(driver, form, answers):
     return used
 
 def fill_cover_letter(driver, form, job, profile, directory):
-    matches = [row for row in fields(driver, form) if not row["value"] and not row["readonly"]
+    matches = [row for row in fields(driver, form) if not row["value"] and not row["readonly"] and not row.get("attached")
                and row["kind"] in {"textarea", "text", "file"}
                and is_letter_field(row["label"], row["name"])]
     if not matches:
@@ -410,8 +435,7 @@ def preview_required(driver, form, profile):
     Unknown required answers stay manual. This is a current-step check, not a
     promise that later steps, upload validation or final submission will work.
     """
-    candidates = driver.execute_script(
-        FILL_SCRIPT.replace("document.querySelectorAll('input')", "arguments[0].querySelectorAll('input')"), form)
+    candidates = driver.execute_script(FILL_SCRIPT, form)
     fillable = set()
     used = set()
     for key, element in candidates:
@@ -442,12 +466,7 @@ def prepare(driver, url, profile, answers, wait, job=None, letter_directory=None
         return None, reason
     # Reuse the existing conservative contact field mapper, only after recognizing a form.
     # Scope the contact mapper to the verified application form, not the entire site.
-    used = set()
-    for field_key, el in driver.execute_script(
-            FILL_SCRIPT.replace("document.querySelectorAll('input')", "arguments[0].querySelectorAll('input')"), form):
-        if field_key not in used and profile.get(field_key) and el.is_enabled() and not el.get_property("value"):
-            el.send_keys(profile[field_key])
-            used.add(field_key)
+    fill_current_step(driver, profile, root=form)
     fill_answers(driver, form, answers)
     if job is not None and letter_directory is not None:
         fill_cover_letter(driver, form, job, profile, letter_directory)

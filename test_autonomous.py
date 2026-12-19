@@ -62,6 +62,41 @@ class AutonomousTests(unittest.TestCase):
         self.assertEqual(choose_index("2",["No","Yes"]), "Yes")
         self.assertIsNone(choose_index("Maybe",["No","Yes"]))
 
+    def test_followup_questions_appear_after_first_answer(self):
+        from autonomous import learn_current_answers
+        from unittest.mock import patch
+        initial = self.row(label="Describe a project", kind="text", value="")
+        second = self.row(label="Which tools did you use?", kind="text", value="")
+        manual = self.row(label="Confirm CJIS clearance", kind="text", value="")
+        rows = [[initial], [initial, second, manual], [initial, second, manual]]
+        with patch("autonomous.fields", side_effect=rows), \
+             patch("autonomous.fill_answers", return_value=1) as fill, \
+             patch("builtins.input", side_effect=["Example", "Tools"]) as ask:
+            self.assertEqual(learn_current_answers(None, None, {}, None), 2)
+            self.assertEqual(ask.call_count, 2)
+            self.assertEqual(fill.call_args.args[2], {"which tools did you use": "Tools"})
+
+    def test_required_readonly_dropdown_is_reported_for_manual_review(self):
+        from autonomous import remaining_required
+        from unittest.mock import patch
+        row = self.row(label="Location", kind="combobox", value="", selected="", readonly=True)
+        with patch("autonomous.fields", return_value=[row]):
+            self.assertEqual(remaining_required(None, None), ["Location"])
+
+    def test_saved_answers_reacquire_fields_and_keep_legal_questions_manual(self):
+        from autonomous import fill_answers
+        from unittest.mock import patch, Mock
+        city = self.row(label="City", kind="text", element=Mock(), value="")
+        old = self.row(label="State", kind="text", element=Mock(), value="", required=False)
+        new = dict(old, element=Mock())
+        manual = self.row(label="Citizenship", kind="text", element=Mock(), value="")
+        with patch("autonomous.fields", side_effect=[[city, old], [new, manual], [manual]]):
+            saved = {"city":"Example", "state":"NC", "citizenship":"Blocked"}
+            self.assertEqual(fill_answers(None, None, saved), 2)
+        new["element"].send_keys.assert_called_once_with("NC")
+        old["element"].send_keys.assert_not_called()
+        manual["element"].send_keys.assert_not_called()
+
     def test_identity(self):
         self.assertTrue(eligible_url("https://job-boards.greenhouse.io/example/jobs/123", "greenhouse:123"))
         self.assertFalse(eligible_url("https://job-boards.greenhouse.io/example/jobs/124", "greenhouse:123"))

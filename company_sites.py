@@ -10,6 +10,8 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 
+from selenium.common.exceptions import ElementNotInteractableException, StaleElementReferenceException
+
 from career_filters import Posting, QUERIES, assess
 
 # Verified public boards; additional boards can be supplied on the command line.
@@ -190,9 +192,39 @@ def ranked_jobs(boards, options, fetch=None):
             print(f"  Board {board} unavailable: {exc}")
     return sorted(found, key=lambda item: -item[0])
 
+# Greenhouse gives both file controls the label "Attach". Use the accessible
+# name of a single-upload group, never the position of a button on the page.
+# Share the result between contact filling, letter filling and required checks.
+UPLOAD_SCRIPT = r"""
+function uploadInfo(el) {
+  const group = el.closest('[role=group],fieldset');
+  const namedBy = node => (node.getAttribute('aria-labelledby') || '').split(/\s+/)
+    .map(id => document.getElementById(id)?.textContent || '').join(' ').trim();
+  const direct = [el.getAttribute('aria-label'), namedBy(el),
+    ...Array.from(el.labels || [], l => l.innerText)].filter(Boolean);
+  const specific = direct.map(s => s.trim()).filter(s =>
+    s && !/^(?:attach|upload|choose file|select file|browse)\s*\*?$/i.test(s));
+  const groupName = group && (namedBy(group) || group.getAttribute('aria-label') ||
+    group.querySelector(':scope > legend')?.innerText || '').trim();
+  const single = group && group.querySelectorAll('input[type=file]').length === 1;
+  const label = specific[0] || (single && groupName) || direct[0] || '';
+  const required = single && group.getAttribute('aria-required') === 'true';
+  const norm = s => (s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+    .toLowerCase().replace(/[^a-z0-9]+/g,' ').trim().replace(/ (required|optional)$/, '');
+  const kind = s => /^(resume|cv|resume cv|upload resume|resume upload|upload cv)$/.test(norm(s))
+    ? 'resume' : /^(upload |attach )?cover ?letter$/.test(norm(s)) ? 'letter' : '';
+  const role = kind(label);
+  const conflict = role && (specific.some(t => kind(t) !== role) ||
+    (single && groupName && kind(groupName) !== role) ||
+    [el.id, el.name].some(t => kind(t) && kind(t) !== role));
+  const attached = single && !!group.querySelector('.file-upload__filename, button[aria-label*="remove" i]');
+  return {label: conflict ? 'Ambiguous file upload' : label, required, attached};
+}
+"""
+
 # Only explicitly identified contact fields, never demographic, legal, pay,
 # password, eligibility, signature, cover letter or screening questions.
-FILL_SCRIPT = """
+FILL_SCRIPT = UPLOAD_SCRIPT + """
 const allowed = {
   'given-name':'first_name', 'family-name':'last_name', 'name':'full_name',
   'email':'email', 'tel':'phone', 'tel-national':'phone',
@@ -205,13 +237,16 @@ const allowed = {
   'resume':'resume', 'cv':'resume', 'resume cv':'resume', 'upload resume':'resume',
   'resume upload':'resume', 'upload cv':'resume'
 };
-const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const norm = s => (s || '').toLowerCase().replace(/é/g, 'e').replace(/[^a-z0-9]+/g, ' ').trim().replace(/ (required|optional)$/, '');
 const found = [];
-for (const el of document.querySelectorAll('input')) {
+for (const el of (arguments[0] || document).querySelectorAll('input')) {
   const type = (el.type || '').toLowerCase();
   if (!['text','email','tel','file'].includes(type) || el.disabled || el.readOnly || el.value) continue;
+  if (el.matches('[role=combobox]') || el.closest('[inert], [hidden]')) continue;
   if (type !== 'file' && (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible')) continue;
-  const label = [Array.from(el.labels || []).map(x => x.innerText).join(' '),
+  const upload = type === 'file' && uploadInfo(el);
+  if (upload && upload.attached) continue;
+  const label = upload ? [upload.label] : [Array.from(el.labels || []).map(x => x.innerText).join(' '),
     el.getAttribute('aria-label'), (el.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => document.getElementById(id)?.innerText || '').join(' ')];
   const context = norm(label.join(' '));
   if (/\\b(password|confirm|reference|referral|employer|manager|recruiter|emergency|alternate|secondary|signature|supervisor|guardian)\\b/.test(context)) continue;
@@ -231,16 +266,22 @@ return found;
 def fill_current_step(driver, profile, root=None):
     count = 0
     used = set()
-    script = FILL_SCRIPT if root is None else FILL_SCRIPT.replace(
-        "document.querySelectorAll('input')", "arguments[0].querySelectorAll('input')")
-    candidates = driver.execute_script(script) if root is None else driver.execute_script(script, root)
-    for key, element in candidates:
-        if key in used or not profile.get(key):
-            continue
-        if not element.is_enabled() or element.get_property("value"):
-            continue
-        element.send_keys(profile[key])
+    # A controlled input may replace all its siblings on change. Resolve the
+    # next element from the same root and never send a field twice in one pass.
+    while True:
+        candidates = driver.execute_script(FILL_SCRIPT, root)
+        match = next(((k, e) for k, e in candidates if k not in used and profile.get(k)), None)
+        if match is None:
+            break
+        key, element = match
         used.add(key)
+        try:
+            if not element.is_enabled() or element.get_property("value"):
+                continue
+            element.send_keys(profile[key])
+        except (ElementNotInteractableException, StaleElementReferenceException):
+            print(f"  Check the {key.replace('_', ' ')} field in Chrome. The control changed or was unavailable.", flush=True)
+            continue
         count += 1
     return count
 

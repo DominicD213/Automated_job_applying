@@ -14,6 +14,75 @@ from apply_discovery import search_apply, click_apply, discover
 from selenium.webdriver.common.by import By
 
 
+def check_assisted_forms(driver, folder, profile, job):
+    """Use fictitious data exclusively on local fixtures."""
+    from types import SimpleNamespace
+    from unittest.mock import patch, PropertyMock
+    import main
+
+    fixture = folder / "assisted.html"
+    fixture.write_text("""<!doctype html><meta charset=utf-8>
+    <form id="application-form" onsubmit="event.preventDefault();window.submitted=true">
+      <label>First name (required)<input required></label>
+      <label>Last name*<input required></label>
+      <label>Email*<input id=email type=text required></label>
+      <label>Phone<input type=tel></label>
+      <div role=group aria-labelledby=letter-title>
+        <div id=letter-title>Cover Letter</div>
+        <label for=cover_letter>Attach</label><input type=file id=cover_letter accept=".docx">
+      </div>
+      <div role=group aria-labelledby=resume-title aria-required=true>
+        <div id=resume-title>Resume/CV</div>
+        <label for=resume>Attach</label><input type=file id=resume>
+      </div>
+      <div role=group aria-label="Resume">
+        <label for=conflict>Upload transcript</label><input type=file id=conflict>
+      </div>
+      <label>Attach<input type=file id=unknown></label>
+      <button>Submit application</button>
+    </form>""", encoding="utf-8")
+    driver.get(fixture.as_uri())
+    form = form_candidates(driver)[0]
+    assert preview_required(driver, form, {}) == ["First name (required)", "Last name*", "Email*", "Resume/CV"]
+    assert not any(row["value"] for row in fields(driver, form))
+    opts = SimpleNamespace(profile_data=profile, approved_answers={}, cover_letters=True,
+                           learn_answers=False, answers=folder / "answers.json")
+    with patch("main.HOME", folder):
+        assert main.assisted_prefill(driver, form, opts, job) == 5
+        assert main.assisted_prefill(driver, form, opts, job) == 0
+    files = driver.execute_script("""
+        return Object.fromEntries(Array.from(document.querySelectorAll('input[type=file]'),
+            e => [e.id, Array.from(e.files, f => f.name)]));
+    """)
+    assert files["resume"] == [Path(profile["resume"]).name]
+    assert len(files["cover_letter"]) == 1 and files["cover_letter"][0].endswith(".docx")
+    assert files["unknown"] == files["conflict"] == []
+    assert not driver.execute_script("return window.submitted")
+    print("LOCAL BROWSER: identical Attach labels resolved, unknown uploads untouched, repeat pass preserved data.")
+
+    fixture.write_text("""<!doctype html><meta charset=utf-8>
+    <script>setTimeout(() => {
+      document.body.innerHTML = '<form id="application-form"><label>Example project<input required id="project"></label>'+
+        '<button>Submit application</button></form>';
+      document.querySelector('form').onsubmit = e => {e.preventDefault(); window.submitted=true};
+      document.querySelector('#project').oninput = () => {
+        if (!document.querySelector('#tools')) document.querySelector('form').insertAdjacentHTML(
+          'beforeend','<label>Tools used<input id="tools" required></label>');
+      };
+    }, 500)</script><body></body>""", encoding="utf-8")
+    driver.get(fixture.as_uri())
+    opts.learn_answers = True
+    url = "https://job-boards.greenhouse.io/example/jobs/123"
+    with patch.object(type(driver), "current_url", new_callable=PropertyMock, return_value=url), \
+         patch("builtins.input", side_effect=["Example", "Test tools"]):
+        assert main.fill_open_employer_step(driver, opts, job) == 2
+    assert driver.current_url == fixture.as_uri()
+    assert driver.find_element(By.ID, "tools").get_property("value") == "Test tools"
+    assert not driver.execute_script("return window.submitted")
+    assert not form_candidates(driver), "Later steps must stay ineligible for autonomous submission"
+    print("LOCAL BROWSER: delayed question-only form and follow-up prompted without navigation or submission.")
+
+
 def main():
     live = []
     for board in DEFAULT_BOARDS:
@@ -43,6 +112,7 @@ def main():
         # No typing, uploads, challenge interaction, or submit clicks on live pages.
         from selenium.common.exceptions import WebDriverException, TimeoutException
         from autonomous import challenge
+        from main import wait_for_review_forms
         inspected = 0
         for target in (
             "https://job-boards.greenhouse.io/andurilindustries/jobs/5309459007",
@@ -50,9 +120,9 @@ def main():
         ):
             try:
                 driver.get(target)
-                forms = WebDriverWait(driver, 12).until(lambda d: form_candidates(d) or False)
-                if len(forms) != 1:
-                    print("LIVE FORM AMBIGUOUS:", target, len(forms))
+                forms = wait_for_review_forms(driver, 12)
+                if not forms or len(forms) != 1:
+                    print("LIVE FORM MISSING OR AMBIGUOUS:", target, len(forms or []))
                     continue
                 rows = fields(driver, forms[0])
                 required = sum(bool(r["required"]) for r in rows)
@@ -92,6 +162,7 @@ def main():
         assert all(row["value"] for row in rows)
         assert any("Installed networking systems" in row["value"] for row in rows if row["kind"] == "textarea")
         print("LOCAL BROWSER: contact fields, resume, tailored text and PDF attachment verified; no submission.")
+        check_assisted_forms(driver, folder, profile, test_job)
         buttons = folder / "apply.html"
         buttons.write_text("""<!doctype html><html><body>
         <main><button disabled>Apply</button><button aria-label="Save job">Save</button>

@@ -11,16 +11,16 @@ For an existing installation:
 ```powershell
 cd "$env:USERPROFILE\job-applying-runner"
 git fetch origin
-git switch feature/stable-application-runner
-git pull
+git switch fix/assisted-autofill
+git pull --ff-only
 py -m pip install -r requirements.txt
 py main.py --setup
 ```
 
-Review applications from both LinkedIn and company websites:
+Prefill applications from LinkedIn and company websites, answer prompts, and review the form before submitting it yourself.
 
 ```powershell
-py main.py --career-fit --company-sites --pages 3 --review
+py main.py --career-fit --company-sites --pages 3 --review --prefill-review --learn-answers --cover-letters
 ```
 
 Test autonomous employer application preparation without final submission:

@@ -726,52 +726,129 @@ def assisted_prefill(driver, form, options, job=None):
     """Fill only a verified current form; leave submission and attestations manual."""
     count = fill_current_step(driver, options.profile_data, root=form)
     count += fill_answers(driver, form, getattr(options, "approved_answers", {}))
+    letter_prepared = False
     if getattr(options, "cover_letters", False) and job and job.description and options.profile_data.get("resume"):
-        saved = fill_cover_letter(driver, form, job, options.profile_data, HOME / "cover_letters")
-        if saved:
-            print("  Job-specific cover letter prepared; review before submitting.", flush=True)
+        try:
+            letter_prepared = bool(fill_cover_letter(driver, form, job, options.profile_data, HOME / "cover_letters"))
+        except (NoSuchWindowException, InvalidSessionIdException):
+            raise
+        except Exception as exc:
+            # Optional document parsers have different error types. A broken
+            # letter must not suppress screening questions on a usable form.
+            print(f"  Check the cover letter manually ({type(exc).__name__}). Continuing with questions.", flush=True)
+            mark_navigation(driver, "COVER_LETTER_FAILED")
+        if letter_prepared:
+            print("  Cover letter prepared. Check the text or attachment in Chrome.", flush=True)
     if getattr(options, "learn_answers", False):
         count += learn_current_answers(driver, form, options.approved_answers, options.answers or HOME / "answers.json")
-    print(f"  Prefilled {count} recognized field(s).", flush=True)
+    if count:
+        print(f"  Entered {count} new contact, resume or answer field(s). Verify uploads in Chrome.", flush=True)
+    elif not letter_prepared:
+        print("  No new fields filled. Existing entries were left in place.", flush=True)
     pending = remaining_required(driver, form)
+    mark_navigation(driver, f"PREFILL fields={count} letter={int(letter_prepared)} review={len(pending)}")
     if pending:
         print(f"  {len(pending)} required field(s) still need manual review:", flush=True)
         for label in pending:
             print("    - " + label, flush=True)
-        print("  Complete these in Chrome; repeating autofill cannot answer unsupported or sensitive fields.", flush=True)
+        if not getattr(options, "learn_answers", False):
+            print("  To be prompted for ordinary questions on future runs, use --prefill-review --learn-answers.", flush=True)
+        print("  Check these in Chrome. Complete sensitive questions and unsupported controls yourself.", flush=True)
     else:
         print("  No outstanding required fields recognized. Review the whole form in Chrome before submitting.", flush=True)
     return count
 
 
+def review_forms(driver):
+    """Later application steps can omit both the resume and email controls."""
+    forms = form_candidates(driver)
+    # Accept explicitly identified application steps for assisted review only.
+    # Keep the stricter form_candidates() requirement for automatic submission.
+    selector = ("form#application-form, form#application_form, form[data-testid=application-form], "
+                "form[data-automation-id=jobApplicationForm], form[aria-label='Job application' i]")
+    for form in driver.find_elements(By.CSS_SELECTOR, selector):
+        if (form not in forms and form.is_displayed() and
+                form.find_elements(By.CSS_SELECTOR, "input:not([type=hidden]), select, textarea, [role=combobox]")):
+            forms.append(form)
+    return forms
+
+
+def wait_for_review_forms(driver, seconds=4):
+    """Wait for the same form to survive two polls before entering anything."""
+    previous = None
+    saw_form = False
+
+    def stable(browser):
+        nonlocal previous, saw_form
+        try:
+            current = review_forms(browser)
+        except StaleElementReferenceException:
+            saw_form = True
+            previous = None
+            return False
+        saw_form |= bool(current)
+        if current and current == previous:
+            return current
+        previous = current
+        return False
+
+    try:
+        return wait(driver, stable, seconds)
+    except TimeoutException:
+        # Never fall back to page-wide filling if a form is being replaced.
+        return None if saw_form else []
+
+
 def fill_open_employer_step(driver, options, job=None):
     """Autofill the current document only. Never discover/click Apply or navigate."""
     current = driver.current_url
-    if not https_url(current) or linkedin_url(current) or not options.profile_data:
-        print("  Cannot autofill this page; finish manually.", flush=True)
+    if not https_url(current) or linkedin_url(current):
+        print("  Cannot autofill this page. Check the open employer tab in Chrome.", flush=True)
+        return 0
+    if not any(options.profile_data.values()):
+        print("  Applicant profile is empty. Run py main.py --setup before autofill.", flush=True)
         return 0
     if challenge(driver, allow_passive_badge=True):
+        mark_navigation(driver, "PREFILL_VERIFICATION")
         print("  Complete any active verification yourself before autofill.", flush=True)
         return 0
     if workday_resume_step(current):
         count, message = attach_resume_on_step(driver, options.profile_data)
         print("  " + message, flush=True)
         return count
-    # Recognize forms already present on this page without looking for an Apply
-    # button. The exact provider adapter previously navigated when it found none.
-    forms = form_candidates(driver)
+    # Eager Chrome navigation can return before client-rendered fields exist.
+    # Wait on this document only, then recheck the URL and verification state.
+    forms = wait_for_review_forms(driver)
+    if forms is None:
+        mark_navigation(driver, "PREFILL_FORM_CHANGING")
+        print("  The application is still changing. Wait for it to settle, then type f.", flush=True)
+        return 0
     if driver.current_url != current:
+        mark_navigation(driver, "PREFILL_PAGE_CHANGED")
         print("  The page changed; inspect the current step before autofill.", flush=True)
         return 0
+    if challenge(driver, allow_passive_badge=True):
+        mark_navigation(driver, "PREFILL_VERIFICATION")
+        print("  Complete any active verification yourself before autofill.", flush=True)
+        return 0
     if len(forms) == 1:
-        return assisted_prefill(driver, forms[0], options, job)
+        try:
+            return assisted_prefill(driver, forms[0], options, job)
+        except StaleElementReferenceException:
+            mark_navigation(driver, "PREFILL_FORM_REPLACED")
+            print("  The site replaced the form. Check what was saved, then type f on the current step.", flush=True)
+            return 0
     if len(forms) > 1:
+        mark_navigation(driver, "PREFILL_MULTIPLE_FORMS")
         print("  Multiple forms found; complete the intended form manually.", flush=True)
         return 0
     count = fill_current_step(driver, options.profile_data)
-    print(f"  Filled {count} recognized field(s) on the current page.", flush=True)
+    mark_navigation(driver, f"PREFILL_CONTACT_ONLY fields={count}")
+    print("  No identifiable application form found. Only contact and resume fields were checked.", flush=True)
     if not count:
-        print("  No compatible fields on this page. Open or advance the application yourself in Chrome.", flush=True)
+        print("  No new fields found. Open the application or advance in Chrome, then type f for the new step.", flush=True)
+    else:
+        print(f"  Entered {count} field(s). Check the remaining questions in Chrome.", flush=True)
     return count
 
 
@@ -1388,7 +1465,7 @@ def main():
             options.assist = not (options.unattended or options.skip_incomplete)
             if options.prefill_review:
                 options.approved_answers = load_answers(options.answers or HOME / "answers.json")
-                if not options.profile_data:
+                if not any(options.profile_data.values()):
                     raise ValueError("Run --setup before using --prefill-review.")
             options.reporter = RunReport(db, options.profile_data)
             try:

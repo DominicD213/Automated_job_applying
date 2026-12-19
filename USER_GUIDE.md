@@ -11,8 +11,8 @@ If you already have the repository in your home directory, open PowerShell:
 ```powershell
 cd "$env:USERPROFILE\job-applying-runner"
 git fetch origin
-git switch feature/stable-application-runner
-git pull
+git switch fix/assisted-autofill
+git pull --ff-only
 py -m pip install -r requirements.txt
 ```
 
@@ -20,7 +20,7 @@ For a new installation, clone the repository first (GitHub authentication may be
 
 ```powershell
 cd "$env:USERPROFILE"
-git clone --branch feature/stable-application-runner https://github.com/DominicD213/Automated_job_applying.git job-applying-runner
+git clone --branch fix/assisted-autofill https://github.com/DominicD213/Automated_job_applying.git job-applying-runner
 cd job-applying-runner
 py -m pip install -r requirements.txt
 ```
@@ -289,6 +289,21 @@ py main.py --career-fit --company-sites --location "North Carolina" --no-remote 
 ```
 
 This fills recognized contact fields, résumé uploads and compatible saved exact-label answers on verified employer forms before pausing. It also prefills recognized LinkedIn Easy Apply fields and keeps unsupported external applications open for manual completion. Optional cover letters are generated for recognized external forms when job-description and résumé evidence are available. It does not click final Submit. Complete remaining fields and any legal attestations yourself, submit in Chrome, then enter `a` after confirming the receipt. Enter `s` only to skip without submitting, or Enter for an uncertain outcome. Do not combine this mode with strict `--skip-incomplete`. Automatically skipped applications can be encountered again in assisted mode; explicitly skipped applications stay excluded unless you use --retry-skipped. Submitted or unconfirmed applications stay protected.
+
+### When autofill stops or reports no new fields
+
+Use `--review --prefill-review --learn-answers` to fill contact details and receive prompts for supported required questions. Leave out `--skip-incomplete`. The runner checks the current step and preserves existing entries.
+
+| What you see | What to do |
+| --- | --- |
+| No new fields filled | Check existing entries and the list of remaining required questions. A second pass can find nothing new. |
+| No identifiable application form | Open the employer's application in Chrome. Once the fields appear, return to PowerShell, type `f` and press Enter. |
+| A form changed or a new step appeared | Check which answers the site retained. Type `f` on the current step when it is ready. |
+| Several buttons say Attach | Verify the filename beside each upload. The runner uses the enclosing field's label to distinguish the résumé from the cover letter. Attach ambiguous files yourself. |
+| Cover letter preparation failed | The runner continues with questions. Review or attach a letter yourself if needed. |
+| Verification or a sensitive question | Complete it in Chrome. When the next step appears, type `f` in PowerShell. |
+
+Use `--navigation-debug` to record autofill counts and events such as a form being replaced. These events omit answers and filenames. Always review the employer's confirmation before marking a job submitted.
 
 ### Diagnose a blank Chrome window before LinkedIn opens
 
