@@ -2,11 +2,27 @@
 import re
 from dataclasses import dataclass, field
 
-QUERIES = [
-    '"Solutions Engineer" OR "Field Solutions Engineer" OR "Enterprise Solutions Engineer" OR "Pre-Sales Engineer" OR "Sales Engineer"',
-    '"Mission Engineer" OR "Forward Deployed Engineer" OR "Customer Engineer" OR "Technical Solutions Engineer" OR "Systems Engineer"',
-    '"Solutions Architect" OR "Channel Sales Engineer" OR "AI Solutions Engineer" OR "Technical Solutions Consultant" OR "IoT Solutions Engineer"',
-]
+SOLUTION_TITLES = ("Solutions Engineer", "Solution Engineer")
+QUERIES = [" OR ".join(f'"{title}"' for title in SOLUTION_TITLES)]
+
+
+def title_matches(title, keywords=None):
+    """Match the job title itself, regardless of matches in body text or ads."""
+    if not title or not isinstance(title, str):
+        return False
+    phrases = SOLUTION_TITLES
+    if keywords:
+        phrases = re.findall(r'"([^"]+)"', keywords) or re.split(r"\s+OR\s+", keywords, flags=re.I)
+
+    def normalize(value):
+        return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
+
+    words = " " + normalize(title) + " "
+    if not keywords and re.search(r"\b(manager|director|head|vp|vice president|recruiter)\b", words):
+        return False
+    return any(phrase and f" {phrase} " in words for phrase in map(normalize, phrases))
+
+
 COMPANIES = ("Axon", "Verkada", "Cato Networks", "Cisco", "Motorola Solutions", "Lenovo", "Palantir", "Cloudflare", "CrowdStrike", "Palo Alto Networks", "Datadog", "Fortinet", "Samsara", "Microsoft", "Amazon", "AWS", "NVIDIA")
 
 @dataclass

@@ -161,7 +161,7 @@ def rows_for(db, run_id):
         result.append(d)
     return result
 
-def render_report(db, directory, run_id=None):
+def render_report(db, directory, run_id=None, *, list_only=False):
     schema(db)
     if run_id is None:
         row = db.execute("SELECT run_id FROM report_runs ORDER BY started DESC,rowid DESC LIMIT 1").fetchone()
@@ -171,8 +171,11 @@ def render_report(db, directory, run_id=None):
         run_id = row[0]
     rows = rows_for(db,run_id)
     counts = Counter(r["outcome"] for r in rows)
+    list_only = list_only or set(counts) == {"listed"}
+    heading = "Matching jobs" if list_only else "Application summary"
     confirmed = [r for r in rows if r["outcome"] in CONFIRMED]
-    print("\nApplication summary: " + (", ".join(f"{n} {status}" for status,n in counts.items()) or "no jobs attempted"))
+    summary = ", ".join(f"{n} {s}" for s,n in counts.items()) or ("No matches" if list_only else "No jobs attempted")
+    print(f"\n{heading}: {summary}")
     for r in confirmed:
         fit = r["fit"]
         score = fit.get("score")
@@ -193,11 +196,14 @@ def render_report(db, directory, run_id=None):
                 f'<p class="status">{esc(r["outcome"])} | {esc(fit_label)}</p>'
                 f'<p>{esc(r["location"] or "Location unknown")} · {esc(r["source"])} · {esc(r["pay"])}</p>'
                 + "".join(lines) + f'<p>{esc(r["reason"])} {link}</p></article>')
-    body = "<h2>Confirmed this run</h2>" + ("".join(card(r) for r in confirmed) or "<p>No confirmed submissions in this run.</p>")
-    body += "<h2>Other outcomes</h2>" + ("".join(card(r) for r in rows if r["outcome"] not in CONFIRMED) or "<p>None.</p>")
+    if list_only:
+        body = "".join(card(r) for r in rows) or "<p>No eligible jobs matched this search.</p>"
+    else:
+        body = "<h2>Confirmed this run</h2>" + ("".join(card(r) for r in confirmed) or "<p>No confirmed submissions in this run.</p>")
+        body += "<h2>Other outcomes</h2>" + ("".join(card(r) for r in rows if r["outcome"] not in CONFIRMED) or "<p>None.</p>")
     text = """<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Application summary</title><style>body{font:16px system-ui,sans-serif;max-width:900px;margin:32px auto;padding:0 18px;color:#182333;background:#f6f8fa}article{background:white;border:1px solid #dbe0e7;border-radius:10px;padding:18px;margin:12px 0}h3{margin-top:0}.status{font-weight:bold}p{line-height:1.5}a{color:#1455a0}</style>
-<h1>Application summary</h1>""" + f"<p>{esc(', '.join(f'{n} {s}' for s,n in counts.items()))}</p><p>Fit is a heuristic percentage of recognized job skill groups mentioned in the configured resume, not a hiring probability or proof of qualifications. Salary and other eligibility checks are separate. 'Reported submitted' is user-confirmed.</p>" + body + "</html>"
+<title>""" + heading + """</title><style>body{font:16px system-ui,sans-serif;max-width:900px;margin:32px auto;padding:0 18px;color:#182333;background:#f6f8fa}article{background:white;border:1px solid #dbe0e7;border-radius:10px;padding:18px;margin:12px 0}h3{margin-top:0}.status{font-weight:bold}p{line-height:1.5}a{color:#1455a0}</style>
+""" + f"<h1>{heading}</h1><p>{esc(summary)}</p><p>Fit measures how many skill groups in the posting also appear on your resume. Check salary and qualifications separately.</p>" + body + "</html>"
     directory = Path(directory)
     directory.mkdir(parents=True,exist_ok=True)
     path = directory / f"application-{run_id}.html"

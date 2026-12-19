@@ -17,10 +17,21 @@ py -m pip install -r requirements.txt
 py main.py --setup
 ```
 
+### Browse Solution Engineer jobs
+
+The default search checks the actual job title for **Solution Engineer** or **Solutions Engineer**. It includes specialized and senior versions of both titles. LinkedIn recommendations with unrelated titles are excluded before the runner clicks Apply.
+
+```powershell
+py main.py --list-only --company-sites --location "North Carolina" --no-remote --pages 3
+Invoke-Item "$env:USERPROFILE\.job-applying\reports\latest.html"
+```
+
+### Review applications
+
 Prefill applications from LinkedIn and company websites, answer prompts, and review the form before submitting it yourself.
 
 ```powershell
-py main.py --career-fit --company-sites --pages 3 --review --prefill-review --learn-answers --cover-letters
+py main.py --career-fit --company-sites --location "North Carolina" --no-remote --pages 3 --review --prefill-review --learn-answers --cover-letters
 ```
 
 Test autonomous employer application preparation without final submission:

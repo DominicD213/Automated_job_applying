@@ -20,9 +20,9 @@ from application_report import RunReport, render_report
 from apply_discovery import search_apply, click_apply, discover
 from cover_letters import resume_lines, make_letter, save_letter
 from company_sites import Job
-from career_filters import QUERIES, assess, posting_details
+from career_filters import QUERIES, assess, posting_details, title_matches
 from company_sites import DEFAULT_BOARDS, https_url, identity, platform, parse_board, ranked_jobs, fill_current_step, workday_resume_step, attach_resume_on_step
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -1119,7 +1119,8 @@ def run_company_sites(driver, db, options):
         direct.append(job.url)
     seen = set()
     # A stable blank tab stays open while per-job tabs are closed.
-    driver.get("about:blank")
+    if driver is not None:
+        driver.get("about:blank")
     for url in direct:
         key = identity(url)
         if not key or linkedin_url(url):
@@ -1135,15 +1136,25 @@ def run_company_sites(driver, db, options):
             continue
         seen.add(key)
         job = metadata.get(key)
-        options.reporter.start(key, url, platform(url), job.title if job else "", job.company if job else "", job.location if job else "", job.description if job else "")
-        print(f"Employer job: {url}", flush=True)
+        if job:
+            options.reporter.start(key, url, platform(url), job.title, job.company, job.location, job.description)
+            if options.list_only:
+                print(f"  {job.title} | {job.company} | {url}", flush=True)
+                options.reporter.finish(key, "listed")
+                counts["listed"] += 1
+                continue
         with job_tab(driver):
             try:
                 driver.get(url)
                 if job is None:
                     details = public_posting_details(driver)
-                    options.reporter.details(key, **details)
-                status = review_employer(driver, db, key, options, job)
+                    if options.career_fit and not title_matches(details["title"], options.keywords):
+                        counts["filtered by title"] += 1
+                        continue
+                    options.reporter.start(key, url, platform(url), **details)
+                    print(f"  {details['title']} | {details['company']}", flush=True)
+                print(f"Employer job: {url}", flush=True)
+                status = "listed" if options.list_only else review_employer(driver, db, key, options, job)
             except WebDriverException as exc:
                 print(f"  Browser error ({type(exc).__name__}); job not confirmed.")
                 row = db.execute("SELECT status FROM jobs WHERE job_id=?", (key,)).fetchone()
@@ -1173,7 +1184,10 @@ def public_posting_details(driver):
         if(job){data=job;break;}
       }catch{}
     }
-    const title=typeof data.title==='string'?data.title:first(['h1']);
+    const title=(typeof data.title==='string' && data.title.trim()) ||
+        first(['.job-details-jobs-unified-top-card__job-title', '.jobs-unified-top-card__job-title',
+               '[data-view-name=job-title]', '[data-automation-id=jobPostingHeader] h2',
+               'main h1', 'h1', '.posting-headline h2']);
     const company=data.hiringOrganization?.name || first(['.job-details-jobs-unified-top-card__company-name','.jobs-unified-top-card__company-name','.company-name']);
     const description=first(['#job-details','.jobs-description__content','.jobs-description-content__text','#content','.posting-page .section-wrapper','.job-description','[data-automation-id=jobPostingDescription]']);
     const location=first(['.job-details-jobs-unified-top-card__tertiary-description-container','.jobs-unified-top-card__bullet','.location','[data-automation-id=locations]']);
@@ -1181,14 +1195,26 @@ def public_posting_details(driver):
     """)
 
 
+def linkedin_details(driver):
+    details = public_posting_details(driver)
+    if not details["title"] and linkedin_url(driver.current_url):
+        # The tab title often loads before a dynamic job heading. Use only its
+        # job segment, never matches in the company name or description.
+        title, sep, _ = driver.title.partition(" | ")
+        if sep:
+            details["title"] = re.sub(r"^\(\d+\)\s*", "", title).strip()
+    return details
+
+
 def apply_job(driver, db, job_id, options):
     url = f"{LINKEDIN}/jobs/view/{job_id}/"
     driver.get(url)
     posting = posting_details(driver, wait)
-    details = public_posting_details(driver)
+    details = linkedin_details(driver)
+    if (options.career_fit or not options.keywords) and not title_matches(details["title"], options.keywords):
+        return "filtered by title" if details["title"] else "title unavailable"
     posting.description = details["description"] = posting.description or details["description"]
     posting.company = details["company"] = posting.company or details["company"]
-    options.reporter.details(job_id, header=posting.header, **details)
     if options.career_fit:
         decision = assess(posting, options)
         if decision.rejected:
@@ -1196,6 +1222,10 @@ def apply_job(driver, db, job_id, options):
             return "filtered"
         rating = str(decision.score) if posting.description else "not assessed (description unavailable)"
         print(f"  Fit score {rating}: " + "; ".join(decision.notes))
+    options.reporter.start(job_id, url, "LinkedIn", header=posting.header, **details)
+    if options.list_only:
+        print(f"  {details['title']} | {details['company']} | {url}", flush=True)
+        return "listed"
     try:
         site, button = search_apply(driver, wait, linkedin=True, expected_job=job_id, check_applied=applied, seconds=20, easy_only=options.easy_apply_only)
     except TimeoutException:
@@ -1248,7 +1278,7 @@ def apply_job(driver, db, job_id, options):
 def run(driver, db, options):
     seen, counts = set(), Counter()
     try:
-        queries = ([options.keywords] if options.keywords else QUERIES) if options.career_fit else [options.keywords or "Software Developer"]
+        queries = [options.keywords] if options.keywords else QUERIES
         searches = [(q, options.location, False) for q in queries]
         if options.career_fit and not options.no_remote:
             searches += [(q, "United States", True) for q in queries]
@@ -1303,7 +1333,11 @@ def run(driver, db, options):
                         try:
                             with job_tab(driver):
                                 driver.get(f"{LINKEDIN}/jobs/view/{job_id}/")
-                                decision = assess(posting_details(driver, wait), options)
+                                posting = posting_details(driver, wait)
+                                if not title_matches(linkedin_details(driver)["title"], options.keywords):
+                                    counts["filtered by title"] += 1
+                                    continue
+                                decision = assess(posting, options)
                             if decision.rejected:
                                 print(f"  Filtered {job_id}: " + "; ".join(decision.rejected), flush=True)
                                 counts["filtered"] += 1
@@ -1318,7 +1352,6 @@ def run(driver, db, options):
                 print("  Keeping one application tab open for this batch.", flush=True)
                 with application_batch(driver):
                     for _, job_id in sorted(candidates, key=lambda item: -item[0]):
-                        options.reporter.start(job_id, f"{LINKEDIN}/jobs/view/{job_id}/", "LinkedIn")
                         print(f"LinkedIn job {job_id}", flush=True)
                         mark_navigation(driver, "LINKEDIN_JOB_START")
                         with next_application(driver):
@@ -1351,7 +1384,8 @@ def main():
     parser.add_argument("--history", action="store_true", help="List previously recorded applications and links")
     parser.add_argument("--report", action="store_true", help="Regenerate the latest local application summary without opening Chrome")
     parser.add_argument("--easy-apply-only", action="store_true", help="Request LinkedIn Easy Apply listings and skip jobs without a confirmed Easy Apply button")
-    parser.add_argument("--career-fit", action="store_true", help="Search high-paying customer-facing engineering jobs; always review before submission")
+    parser.add_argument("--career-fit", action="store_true", help="Find Solution Engineer and Solutions Engineer roles with career filters and manual review")
+    parser.add_argument("--list-only", action="store_true", help="List matching jobs and links in the report without starting applications")
     parser.add_argument("--rank-first", action="store_true", help="Pre-score all LinkedIn listings on each page before review; slower startup")
     parser.add_argument("--min-base", type=int, default=110000, help="Minimum annual base salary for career-fit (default: 110000)")
     parser.add_argument("--preferred-base", type=int, default=140000, help="Preferred annual base salary (default: 140000)")
@@ -1382,6 +1416,11 @@ def main():
     mode.add_argument("--review", action="store_true", help="Review and submit every application yourself")
     mode.add_argument("--unattended", action="store_true", help="Skip forms that need manual input")
     options = parser.parse_args()
+    if options.list_only:
+        if (options.auto_apply or options.submit_approved or options.prefill_review or options.unattended
+                or options.accounts or options.search_check):
+            parser.error("--list-only is for browsing jobs. Omit application, account and search-check flags.")
+        options.career_fit = True
     if not 0 <= options.retries <= 3:
         parser.error("--retries must be 0-3")
     if options.search_check and (options.auto_apply or options.company_only or options.company_sites or options.board or options.apply_url or options.urls_file):
@@ -1461,7 +1500,13 @@ def main():
                 for job_id, status, url, reason in db.execute("SELECT jobs.job_id, jobs.status, jobs.url, CASE WHEN jobs.status=\'skipped incomplete\' THEN application_skips.reason WHEN jobs.status=\'skipped\' AND EXISTS (SELECT 1 FROM manual_skips WHERE manual_skips.job_id=jobs.job_id) THEN \'Explicitly skipped by applicant\' ELSE NULL END FROM jobs LEFT JOIN application_skips ON jobs.job_id=application_skips.job_id ORDER BY jobs.updated DESC"):
                     print(f"{job_id}  {status}  {url}" + (f"  | {reason}" if reason else ""))
                 return
-            options.profile_data = read_profile(profile_path) if options.profile or profile_path.exists() else {}
+            try:
+                options.profile_data = read_profile(profile_path) if options.profile or profile_path.exists() else {}
+            except (OSError, ValueError):
+                if not options.list_only:
+                    raise
+                print("Profile or resume unavailable. Listing jobs without resume scores.", flush=True)
+                options.profile_data = {}
             options.assist = not (options.unattended or options.skip_incomplete)
             if options.prefill_review:
                 options.approved_answers = load_answers(options.answers or HOME / "answers.json")
@@ -1469,7 +1514,8 @@ def main():
                     raise ValueError("Run --setup before using --prefill-review.")
             options.reporter = RunReport(db, options.profile_data)
             try:
-                with start_browser(browser_profile, options.chrome_driver, options.navigation_debug) as driver:
+                boards_only = options.list_only and options.company_only and not (options.apply_url or options.urls_file)
+                with (nullcontext() if boards_only else start_browser(browser_profile, options.chrome_driver, options.navigation_debug)) as driver:
                     if options.auto_apply:
                         run_autonomous(driver, db, options)
                         return
@@ -1480,7 +1526,7 @@ def main():
                         run_company_sites(driver, db, options)
             finally:
                 options.reporter.close()
-                render_report(db, HOME / "reports", options.reporter.id)
+                render_report(db, HOME / "reports", options.reporter.id, list_only=options.list_only)
     except KeyboardInterrupt:
         print("\nStopped.")
     except (OSError, ValueError, sqlite3.Error, WebDriverException, EOFError, RuntimeError) as exc:

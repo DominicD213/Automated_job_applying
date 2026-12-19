@@ -39,6 +39,15 @@ The profile is saved locally at `%USERPROFILE%\.job-applying\profile.json`. Keep
 
 ## 3. Choose an application mode
 
+### Browse matching jobs
+
+```powershell
+py main.py --list-only --company-sites --location "North Carolina" --no-remote --pages 3
+Invoke-Item "$env:USERPROFILE\.job-applying\reports\latest.html"
+```
+
+This searches LinkedIn and the configured employer boards. The report includes posting links and the available fit information. Listing a job leaves application history unchanged. The runner does not click Apply, fill forms or submit applications in this mode. Use `--company-only` in place of `--company-sites` to browse employer feeds without launching Chrome.
+
 ### LinkedIn and company websites (recommended for assisted review)
 
 ```powershell
@@ -93,7 +102,7 @@ py main.py --career-fit --keywords "Solutions Engineer" --location "North Caroli
 py main.py --apply-url "PASTE_REAL_EMPLOYER_JOB_URL_HERE" --review
 ```
 
-Replace the placeholder with an actual employer job URL. This opens the exact posting and bypasses the discovery filters. Multiple URLs can be supplied with repeatable `--apply-url` flags or a text file using `--urls-file employer_urls.txt`.
+Replace the placeholder with an actual employer job URL. This opens the exact posting. Adding `--career-fit` or `--list-only` checks its title. Multiple URLs can be supplied with repeatable `--apply-url` flags or a text file using `--urls-file employer_urls.txt`.
 
 ## 4. Autonomous employer applications
 
@@ -130,7 +139,7 @@ Autonomous mode currently does not search LinkedIn or automatically complete Wor
 
 Experience and degree requirements are ranking signals rather than guaranteed eligibility checks. Missing or ambiguous salary data is retained. Review remote eligibility and actual qualifications before applying.
 
-Target roles include Solutions Engineer, Field Solutions Engineer, Pre-Sales Engineer, Enterprise Solutions Engineer, Mission Engineer, Sales Engineer, Technical Solutions Engineer, Forward Deployed Engineer, Customer Engineer, Systems Engineer, Solutions Architect, Channel Sales Engineer, AI Solutions Engineer, Technical Solutions Consultant and IoT Solutions Engineer.
+The default title filter includes roles containing **Solution Engineer** or **Solutions Engineer**, such as Senior Solutions Engineer, Field Solution Engineer and Solutions Engineer II. It excludes standalone Sales Engineer, Mission Engineer, Systems Engineer, Solutions Architect and management roles. A match in the job description alone is insufficient. Unrecognized titles are skipped before applying. Use `--keywords` only to override the default titles.
 
 ## 6. Application workflow
 
@@ -211,7 +220,8 @@ Unknown questions and sensitive attestations still need review. Never commit the
 | --- | --- |
 | --setup | Update local applicant profile |
 | --profile PATH | Use another applicant JSON file |
-| --career-fit | Enable career filters |
+| --career-fit | Search for solution engineering roles and apply career filters |
+| --list-only | Browse matching jobs and save a report without starting applications |
 | --keywords TEXT | Override default job titles |
 | --location TEXT | Specify job search location |
 | --min-base 110000 | Minimum stated annual base salary |

@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 from selenium.common.exceptions import ElementNotInteractableException, StaleElementReferenceException
 
-from career_filters import Posting, QUERIES, assess
+from career_filters import Posting, assess, title_matches
 
 # Verified public boards; additional boards can be supplied on the command line.
 DEFAULT_BOARDS = ("greenhouse:axon", "greenhouse:verkada", "lever:palantir", "greenhouse:bandwidth", "greenhouse:pagerduty")
@@ -160,15 +160,6 @@ def location_matches(job, location, include_remote):
     us = bool(re.search(r"\b(?:united states|usa|u\.s\.|us|north america)\b", loc))
     unrestricted = loc.strip(" ;") in {"remote", "remote - usa", "remote, usa"}
     return include_remote and remote and (us or unrestricted)
-
-def title_matches(title, keywords=None):
-    if keywords:
-        phrases = re.findall(r'"([^"]+)"', keywords) or re.split(r"\s+OR\s+", keywords, flags=re.I)
-    else:
-        phrases = [p for query in QUERIES for p in re.findall(r'"([^"]+)"', query)]
-    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
-    title = norm(title)
-    return any(norm(p) and re.search(r"\b" + re.escape(norm(p)) + r"\b", title) for p in phrases)
 
 def ranked_jobs(boards, options, fetch=None):
     seen = set()

@@ -25,8 +25,24 @@ class CompanySiteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_board("greenhouse:../bad")
     def test_title(self):
-        self.assertTrue(title_matches("Senior Pre-Sales Engineer"))
-        self.assertFalse(title_matches("Accountant"))
+        for title in ("Senior Solutions Engineer", "Solution Engineer II", "Field Solutions Engineer",
+                      "ENTERPRISE SOLUTION ENGINEER - EAST", "Technical Solutions Engineer, AI"):
+            self.assertTrue(title_matches(title), title)
+        for title in ("Senior Pre-Sales Engineer", "Mission Engineer II", "Sales Engineer",
+                      "Solutions Architect", "Forward Deployed Engineer", "Solutions Engineering Manager",
+                      "Solutions Engineer Manager", "Customer Engineer", "Systems Engineer",
+                      "Solutions Engineering Intern", "Solutions Consultant", "Accountant", "", None):
+            self.assertFalse(title_matches(title), title)
+        self.assertTrue(title_matches("Senior Pre-Sales Engineer", "Pre-Sales Engineer"))
+
+    def test_only_title_matters_for_board_discovery(self):
+        rows = {"jobs": [{"title":title, "content":"Work closely with a Solutions Engineer.",
+                          "location":{"name":"Raleigh, NC"},
+                          "absolute_url":f"https://job-boards.greenhouse.io/example/jobs/{i}"}
+                         for i, title in enumerate(["Solutions Architect", "Solution Engineer",
+                                                    "Sales Engineer", "Senior Solutions Engineer"])]}
+        jobs = ranked_jobs(["greenhouse:example"], OPTIONS, lambda url: rows)
+        self.assertEqual([job.title for _,job,_ in jobs], ["Solution Engineer", "Senior Solutions Engineer"])
     def test_location(self):
         self.assertTrue(location_matches(Job("SE","A","Raleigh, NC",""), "North Carolina", False))
         self.assertFalse(location_matches(Job("SE","A","Remote - Germany","",remote=True), "North Carolina", True))
